@@ -289,6 +289,7 @@ const (
 	MsgListMore                    MsgKey = "list_more"
 	MsgListPageHint                MsgKey = "list_page_hint"
 	MsgListSwitchHint              MsgKey = "list_switch_hint"
+	MsgListButtonHint              MsgKey = "list_button_hint"
 	MsgListError                   MsgKey = "list_error"
 	MsgHistoryEmpty                MsgKey = "history_empty"
 	MsgHistoryReadFailed           MsgKey = "history_read_failed"
@@ -883,6 +884,36 @@ const (
 	MsgAgentCronToolPrompt  MsgKey = "agent_cron_tool_prompt"
 	MsgAgentTimerToolPrompt MsgKey = "agent_timer_tool_prompt"
 	MsgAgentRelayToolPrompt MsgKey = "agent_relay_tool_prompt"
+
+	// Inline UX (Telegram and other InlineUXPlatform adapters)
+	MsgListCurrentLine          MsgKey = "list_current_line"
+	MsgListCurrentJump          MsgKey = "list_current_jump"
+	MsgBtnRefresh               MsgKey = "btn_refresh"
+	MsgBtnSearch                MsgKey = "btn_search"
+	MsgBtnDelete                MsgKey = "btn_delete"
+	MsgBtnBackToList            MsgKey = "btn_back_to_list"
+	MsgBtnHistory               MsgKey = "btn_history"
+	MsgBtnRename                MsgKey = "btn_rename"
+	MsgBtnNewSession            MsgKey = "btn_new_session"
+	MsgBtnHelp                  MsgKey = "btn_help"
+	MsgBtnRun                   MsgKey = "btn_run"
+	MsgListStale                MsgKey = "list_stale"
+	MsgSwitchSuccessCompact     MsgKey = "switch_success_compact"
+	MsgStopButton               MsgKey = "stop_button"
+	MsgNamePrompt               MsgKey = "name_prompt"
+	MsgNameSetCompact           MsgKey = "name_set_compact"
+	MsgSearchPrompt             MsgKey = "search_prompt"
+	MsgDeleteModeCancelled      MsgKey = "delete_mode_cancelled"
+	MsgDeleteModeConfirmInline  MsgKey = "delete_mode_confirm_inline"
+	MsgDeleteModeStale          MsgKey = "delete_mode_stale"
+	MsgDeleteModeMissingGeneric MsgKey = "delete_mode_missing_generic"
+	MsgConfirmDeleteCron        MsgKey = "confirm_delete_cron"
+	MsgConfirmDeleteTimer       MsgKey = "confirm_delete_timer"
+	MsgConfirmDeleteAlias       MsgKey = "confirm_delete_alias"
+	MsgConfirmDeleteCommand     MsgKey = "confirm_delete_command"
+	MsgBtnClearProvider         MsgKey = "btn_clear_provider"
+	MsgBtnUndoNew               MsgKey = "btn_undo_new"
+	MsgBtnSwitchSession         MsgKey = "btn_switch_session"
 )
 
 const (
@@ -2072,6 +2103,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "\n`/switch <序號>` 切換會話",
 		LangJapanese:           "\n`/switch <番号>` でセッション切替",
 		LangSpanish:            "\n`/switch <número>` para cambiar sesión",
+	},
+	MsgListButtonHint: {
+		LangEnglish:            "\n👇 Tap a button below to switch session",
+		LangChinese:            "\n👇 点击下方按钮切换会话",
+		LangTraditionalChinese: "\n👇 點擊下方按鈕切換會話",
+		LangJapanese:           "\n👇 下のボタンをタップしてセッションを切替",
+		LangSpanish:            "\n👇 Toca un botón abajo para cambiar de sesión",
 	},
 	MsgListError: {
 		LangEnglish:            "❌ Failed to list sessions: %v",
@@ -6036,6 +6074,202 @@ Environment variables CC_PROJECT and CC_SESSION_KEY are already set, so the rela
 会话在群聊里可见,每个 bot 维护自己的 relay 会话。
 
 环境变量 CC_PROJECT 和 CC_SESSION_KEY 已经设置好,relay 知道用哪个群聊。`,
+	},
+	MsgListCurrentLine: {
+		LangEnglish:            "▶ Current: #%d %s · %d msgs",
+		LangChinese:            "▶ 当前：#%d %s · %d 条消息",
+		LangTraditionalChinese: "▶ 目前：#%d %s · %d 則訊息",
+		LangJapanese:           "▶ 現在: #%d %s · %d 件",
+		LangSpanish:            "▶ Actual: #%d %s · %d mensajes",
+	},
+	MsgListCurrentJump: {
+		LangEnglish:            "▶ Current #%d",
+		LangChinese:            "▶ 当前 #%d",
+		LangTraditionalChinese: "▶ 目前 #%d",
+		LangJapanese:           "▶ 現在 #%d",
+		LangSpanish:            "▶ Actual #%d",
+	},
+	MsgBtnRefresh: {
+		LangEnglish:            "🔄 Refresh",
+		LangChinese:            "🔄 刷新",
+		LangTraditionalChinese: "🔄 重新整理",
+		LangJapanese:           "🔄 更新",
+		LangSpanish:            "🔄 Actualizar",
+	},
+	MsgBtnSearch: {
+		LangEnglish:            "🔍 Search",
+		LangChinese:            "🔍 搜索",
+		LangTraditionalChinese: "🔍 搜尋",
+		LangJapanese:           "🔍 検索",
+		LangSpanish:            "🔍 Buscar",
+	},
+	MsgBtnDelete: {
+		LangEnglish:            "🗑 Delete",
+		LangChinese:            "🗑 删除",
+		LangTraditionalChinese: "🗑 刪除",
+		LangJapanese:           "🗑 削除",
+		LangSpanish:            "🗑 Eliminar",
+	},
+	MsgBtnBackToList: {
+		LangEnglish:            "📋 Sessions",
+		LangChinese:            "📋 返回列表",
+		LangTraditionalChinese: "📋 返回列表",
+		LangJapanese:           "📋 一覧へ",
+		LangSpanish:            "📋 Lista",
+	},
+	MsgBtnHistory: {
+		LangEnglish:            "📜 History",
+		LangChinese:            "📜 历史",
+		LangTraditionalChinese: "📜 歷史",
+		LangJapanese:           "📜 履歴",
+		LangSpanish:            "📜 Historial",
+	},
+	MsgBtnRename: {
+		LangEnglish:            "✏️ Rename",
+		LangChinese:            "✏️ 重命名",
+		LangTraditionalChinese: "✏️ 重新命名",
+		LangJapanese:           "✏️ 名前変更",
+		LangSpanish:            "✏️ Renombrar",
+	},
+	MsgBtnNewSession: {
+		LangEnglish:            "➕ New session",
+		LangChinese:            "➕ 新建会话",
+		LangTraditionalChinese: "➕ 新增會話",
+		LangJapanese:           "➕ 新規セッション",
+		LangSpanish:            "➕ Nueva sesión",
+	},
+	MsgBtnHelp: {
+		LangEnglish:            "❓ Help",
+		LangChinese:            "❓ 帮助",
+		LangTraditionalChinese: "❓ 說明",
+		LangJapanese:           "❓ ヘルプ",
+		LangSpanish:            "❓ Ayuda",
+	},
+	MsgBtnRun: {
+		LangEnglish:            "▶ Run",
+		LangChinese:            "▶ 执行",
+		LangTraditionalChinese: "▶ 執行",
+		LangJapanese:           "▶ 実行",
+		LangSpanish:            "▶ Ejecutar",
+	},
+	MsgListStale: {
+		LangEnglish:            "🔄 This list has changed. Refresh and try again.",
+		LangChinese:            "🔄 此列表已更新，请刷新后重试。",
+		LangTraditionalChinese: "🔄 此列表已更新，請重新整理後重試。",
+		LangJapanese:           "🔄 このリストは更新されました。更新して再試行してください。",
+		LangSpanish:            "🔄 Esta lista ha cambiado. Actualiza e inténtalo de nuevo.",
+	},
+	MsgSwitchSuccessCompact: {
+		LangEnglish:            "✅ Switched to: %s (%d msgs)",
+		LangChinese:            "✅ 已切换到：%s（%d 条消息）",
+		LangTraditionalChinese: "✅ 已切換到：%s（%d 則訊息）",
+		LangJapanese:           "✅ 切り替えました：%s（%d 件）",
+		LangSpanish:            "✅ Cambiado a: %s (%d mensajes)",
+	},
+	MsgStopButton: {
+		LangEnglish:            "⏹ Stop",
+		LangChinese:            "⏹ 停止任务",
+		LangTraditionalChinese: "⏹ 停止任務",
+		LangJapanese:           "⏹ 停止",
+		LangSpanish:            "⏹ Detener",
+	},
+	MsgNamePrompt: {
+		LangEnglish:            "✏️ Reply to this message with the new session name (current: %s)",
+		LangChinese:            "✏️ 请回复此消息输入新的会话名称（当前：%s）",
+		LangTraditionalChinese: "✏️ 請回覆此訊息輸入新的會話名稱（目前：%s）",
+		LangJapanese:           "✏️ このメッセージに新しいセッション名を返信してください（現在: %s）",
+		LangSpanish:            "✏️ Responde a este mensaje con el nuevo nombre de sesión (actual: %s)",
+	},
+	MsgNameSetCompact: {
+		LangEnglish:            "✅ Session renamed: %s",
+		LangChinese:            "✅ 会话已重命名：%s",
+		LangTraditionalChinese: "✅ 會話已重新命名：%s",
+		LangJapanese:           "✅ セッション名を変更しました: %s",
+		LangSpanish:            "✅ Sesión renombrada: %s",
+	},
+	MsgSearchPrompt: {
+		LangEnglish:            "🔍 Reply to this message with a search keyword",
+		LangChinese:            "🔍 请回复此消息输入搜索关键词",
+		LangTraditionalChinese: "🔍 請回覆此訊息輸入搜尋關鍵字",
+		LangJapanese:           "🔍 このメッセージに検索キーワードを返信してください",
+		LangSpanish:            "🔍 Responde a este mensaje con una palabra clave",
+	},
+	MsgDeleteModeCancelled: {
+		LangEnglish:            "Cancelled.",
+		LangChinese:            "已取消。",
+		LangTraditionalChinese: "已取消。",
+		LangJapanese:           "キャンセルしました。",
+		LangSpanish:            "Cancelado.",
+	},
+	MsgDeleteModeConfirmInline: {
+		LangEnglish:            "⚠️ Delete the following %d session(s)?",
+		LangChinese:            "⚠️ 确认删除以下 %d 个会话？",
+		LangTraditionalChinese: "⚠️ 確認刪除以下 %d 個會話？",
+		LangJapanese:           "⚠️ 以下の %d 件のセッションを削除しますか？",
+		LangSpanish:            "⚠️ ¿Eliminar las siguientes %d sesiones?",
+	},
+	MsgDeleteModeStale: {
+		LangEnglish:            "This entry is no longer in the list. Refresh and try again.",
+		LangChinese:            "该会话已不在列表中，请刷新后重试。",
+		LangTraditionalChinese: "該會話已不在列表中，請重新整理後重試。",
+		LangJapanese:           "この項目は一覧にありません。更新して再試行してください。",
+		LangSpanish:            "Esta entrada ya no está en la lista. Actualiza e inténtalo de nuevo.",
+	},
+	MsgDeleteModeMissingGeneric: {
+		LangEnglish:            "%d selected session(s) no longer exist and were skipped.",
+		LangChinese:            "有 %d 个选中的会话已不存在，已跳过。",
+		LangTraditionalChinese: "有 %d 個選中的會話已不存在，已略過。",
+		LangJapanese:           "選択した %d 件のセッションは存在しないためスキップしました。",
+		LangSpanish:            "%d sesión(es) seleccionada(s) ya no existen y se omitieron.",
+	},
+	MsgConfirmDeleteCron: {
+		LangEnglish:            "⚠️ Delete this scheduled task?\n\n%s",
+		LangChinese:            "⚠️ 确认删除该定时任务？\n\n%s",
+		LangTraditionalChinese: "⚠️ 確認刪除該定時任務？\n\n%s",
+		LangJapanese:           "⚠️ このスケジュールタスクを削除しますか？\n\n%s",
+		LangSpanish:            "⚠️ ¿Eliminar esta tarea programada?\n\n%s",
+	},
+	MsgConfirmDeleteTimer: {
+		LangEnglish:            "⚠️ Cancel this timer?\n\n%s",
+		LangChinese:            "⚠️ 确认取消该定时器？\n\n%s",
+		LangTraditionalChinese: "⚠️ 確認取消該定時器？\n\n%s",
+		LangJapanese:           "⚠️ このタイマーをキャンセルしますか？\n\n%s",
+		LangSpanish:            "⚠️ ¿Cancelar este temporizador?\n\n%s",
+	},
+	MsgConfirmDeleteAlias: {
+		LangEnglish:            "⚠️ Delete alias `%s`?",
+		LangChinese:            "⚠️ 确认删除别名 `%s`？",
+		LangTraditionalChinese: "⚠️ 確認刪除別名 `%s`？",
+		LangJapanese:           "⚠️ エイリアス `%s` を削除しますか？",
+		LangSpanish:            "⚠️ ¿Eliminar el alias `%s`?",
+	},
+	MsgConfirmDeleteCommand: {
+		LangEnglish:            "⚠️ Delete custom command `/%s`?",
+		LangChinese:            "⚠️ 确认删除自定义命令 `/%s`？",
+		LangTraditionalChinese: "⚠️ 確認刪除自訂命令 `/%s`？",
+		LangJapanese:           "⚠️ カスタムコマンド `/%s` を削除しますか？",
+		LangSpanish:            "⚠️ ¿Eliminar el comando personalizado `/%s`?",
+	},
+	MsgBtnClearProvider: {
+		LangEnglish:            "🧹 Clear",
+		LangChinese:            "🧹 清除",
+		LangTraditionalChinese: "🧹 清除",
+		LangJapanese:           "🧹 クリア",
+		LangSpanish:            "🧹 Limpiar",
+	},
+	MsgBtnUndoNew: {
+		LangEnglish:            "↩️ Back to previous session",
+		LangChinese:            "↩️ 返回刚才会话",
+		LangTraditionalChinese: "↩️ 返回剛才會話",
+		LangJapanese:           "↩️ 前のセッションに戻る",
+		LangSpanish:            "↩️ Volver a la sesión anterior",
+	},
+	MsgBtnSwitchSession: {
+		LangEnglish:            "🔄 Switch session",
+		LangChinese:            "🔄 切换会话",
+		LangTraditionalChinese: "🔄 切換會話",
+		LangJapanese:           "🔄 セッション切替",
+		LangSpanish:            "🔄 Cambiar sesión",
 	},
 }
 

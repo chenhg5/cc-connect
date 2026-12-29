@@ -64,6 +64,53 @@ type streamPreview struct {
 	timerStop chan struct{} // closed when preview ends
 
 	pendingStatus CardStatus // last status set via setStatus(); applied on recovery
+
+	// buttonRows attaches inline buttons (e.g. a stop button) to the preview
+	// message. buttoned records that they are currently shown on the message.
+	buttonRows [][]ButtonOption
+	buttoned   bool
+	stopCheck  func() bool
+}
+
+func (sp *streamPreview) setButtons(rows [][]ButtonOption) {
+	sp.mu.Lock()
+	sp.buttonRows = rows
+	sp.mu.Unlock()
+}
+
+func (sp *streamPreview) setStopCheck(fn func() bool) {
+	sp.mu.Lock()
+	sp.stopCheck = fn
+	sp.mu.Unlock()
+}
+
+// stopRequestedLocked reports whether the turn was stopped/cancelled. Must
+// hold sp.mu.
+func (sp *streamPreview) stopRequestedLocked() bool {
+	return sp.stopCheck != nil && sp.stopCheck()
+}
+
+// DetachButtons removes the inline keyboard from the preview message without
+// touching its text. Safe to call repeatedly (including on a nil preview).
+func (sp *streamPreview) DetachButtons() {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	sp.clearButtonsLocked()
+}
+
+// clearButtonsLocked removes inline buttons from the preview message while
+// keeping its text untouched. Must hold sp.mu.
+func (sp *streamPreview) clearButtonsLocked() {
+	if !sp.buttoned || sp.previewMsgID == nil {
+		sp.buttoned = false
+		return
+	}
+	if bmu, ok := sp.platform.(ButtonMessageUpdater); ok {
+		if err := bmu.ClearMessageButtons(sp.ctx, sp.previewMsgID); err != nil {
+			slog.Debug("stream preview: ClearMessageButtons failed", "error", err)
+		}
+	}
+	sp.buttoned = false
 }
 
 // ToolStepKind identifies the kind of progress row shown in rich cards.
@@ -293,7 +340,7 @@ func (sp *streamPreview) cancelTimerLocked() {
 
 // flushLocked sends the current preview text to the platform. Must hold sp.mu.
 func (sp *streamPreview) flushLocked(text string) {
-	if sp.suppressedLocked() {
+	if sp.suppressedLocked() || sp.stopRequestedLocked() {
 		return
 	}
 	if sp.transform != nil {
@@ -311,7 +358,23 @@ func (sp *streamPreview) flushLocked(text string) {
 	}
 
 	if sp.previewMsgID == nil {
-		// First preview: try to send a new preview message
+		// First preview: try to send a new preview message. When a stop
+		// button is configured, prefer the button-capable starter.
+		if len(sp.buttonRows) > 0 {
+			if buttonStarter, ok := sp.platform.(ButtonPreviewStarter); ok {
+				slog.Debug("stream preview: sending first preview via SendPreviewStartWithButtons", "text_len", len(text))
+				handle, err := buttonStarter.SendPreviewStartWithButtons(sp.ctx, sp.replyCtx, text, sp.buttonRows)
+				if err == nil && handle != nil {
+					sp.previewMsgID = handle
+					sp.buttoned = true
+					sp.lastSentText = text
+					sp.lastSentViaUpdate = false
+					sp.lastSentAt = time.Now()
+					return
+				}
+				slog.Debug("stream preview: button preview start failed, falling back", "error", err)
+			}
+		}
 		if starter, ok := sp.platform.(PreviewStarter); ok {
 			slog.Debug("stream preview: sending first preview via SendPreviewStart", "text_len", len(text))
 			handle, err := starter.SendPreviewStart(sp.ctx, sp.replyCtx, text)
@@ -337,7 +400,17 @@ func (sp *streamPreview) flushLocked(text string) {
 
 	// Update existing preview message
 	slog.Debug("stream preview: updating via UpdateMessage", "text_len", len(text))
-	if err := updater.UpdateMessage(sp.ctx, sp.previewMsgID, text); err != nil {
+	var err error
+	if sp.buttoned {
+		if bmu, ok := sp.platform.(ButtonMessageUpdater); ok {
+			err = bmu.UpdateMessageWithButtons(sp.ctx, sp.previewMsgID, text, sp.buttonRows)
+		} else {
+			err = updater.UpdateMessage(sp.ctx, sp.previewMsgID, text)
+		}
+	} else {
+		err = updater.UpdateMessage(sp.ctx, sp.previewMsgID, text)
+	}
+	if err != nil {
 		slog.Debug("stream preview: update failed, degrading", "error", err)
 		sp.degraded = true
 		return
@@ -360,6 +433,14 @@ func (sp *streamPreview) freeze() {
 		// Background lanes must not commit a partial preview to the chat.
 		return
 	}
+	if sp.stopRequestedLocked() {
+		// The user stopped the turn: the callback reply already turned this
+		// message into the "stopped" confirmation. Do not overwrite it, but
+		// still drop any stop button (e.g. when /stop was typed as text).
+		sp.clearButtonsLocked()
+		sp.degraded = true
+		return
+	}
 
 	if sp.previewMsgID != nil && !sp.degraded {
 		if updater, ok := sp.platform.(MessageUpdater); ok {
@@ -374,6 +455,9 @@ func (sp *streamPreview) freeze() {
 				}
 				_ = updater.UpdateMessage(sp.ctx, sp.previewMsgID, text)
 			}
+			// A frozen preview becomes a permanent message; drop the stop
+			// button so only the active running message offers it.
+			sp.clearButtonsLocked()
 		}
 	}
 
@@ -417,6 +501,7 @@ func (sp *streamPreview) unfreeze() {
 	sp.lastSentText = ""
 	sp.lastSentViaUpdate = false
 	sp.pendingStatus = ""
+	sp.buttoned = false
 
 	// previewMsgID stays nil (set by the matching detachPreview()). The
 	// next flushLocked() will see nil and call SendPreviewStart, opening
@@ -440,13 +525,21 @@ func (sp *streamPreview) discard() {
 	}
 
 	if sp.previewMsgID != nil {
-		if cleaner, ok := sp.platform.(PreviewCleaner); ok {
+		if sp.stopRequestedLocked() {
+			// The message was already edited into the "stopped" confirmation
+			// (or will be); never delete it as a stale preview. Just remove the
+			// stop button if it is still attached.
+			sp.clearButtonsLocked()
+		} else if cleaner, ok := sp.platform.(PreviewCleaner); ok {
 			slog.Debug("stream preview discard: deleting preview")
 			_ = cleaner.DeletePreviewMessage(sp.ctx, sp.previewMsgID)
+		} else {
+			sp.clearButtonsLocked()
 		}
 	}
 
 	sp.previewMsgID = nil
+	sp.buttoned = false
 	sp.degraded = true
 }
 
@@ -476,6 +569,14 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 		close(sp.timerStop)
 	}
 
+	if sp.stopRequestedLocked() {
+		// Turn was cancelled/stopped: the stop callback already edited this
+		// message into the confirmation. Let the caller deliver any final
+		// text as a new message instead of overwriting it.
+		sp.clearButtonsLocked()
+		return false
+	}
+
 	if sp.transform != nil {
 		finalText = sp.transform(finalText)
 	}
@@ -487,6 +588,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 			if finalText != "" && (!hasDecider || decider.ShouldKeepPreviewOnFinish(sp.ctx, sp.replyCtx, finalText)) {
 				if updater, ok := sp.platform.(MessageUpdater); ok {
 					if err := updater.UpdateMessage(sp.ctx, sp.previewMsgID, finalText); err == nil {
+						sp.clearButtonsLocked()
 						if sp.pendingStatus != "" {
 							if statusUpdater, ok := sp.platform.(PreviewStatusUpdater); ok {
 								statusUpdater.SetPreviewStatus(sp.previewMsgID, sp.pendingStatus)
@@ -502,6 +604,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 				slog.Debug("stream preview finish: deleting stale preview (degraded)")
 				_ = cleaner.DeletePreviewMessage(sp.ctx, sp.previewMsgID)
 				sp.previewMsgID = nil
+				sp.buttoned = false
 			}
 		}
 		slog.Debug("stream preview finish: no active preview", "hasHandle", sp.previewMsgID != nil, "degraded", sp.degraded)
@@ -521,11 +624,13 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 			slog.Debug("stream preview finish: deleting preview (PreviewCleaner)")
 			_ = cleaner.DeletePreviewMessage(sp.ctx, sp.previewMsgID)
 			sp.previewMsgID = nil
+			sp.buttoned = false
 			return false
 		}
 		if hasDecider {
 			slog.Debug("stream preview finish: platform declined in-place finalize")
 			sp.previewMsgID = nil
+			sp.buttoned = false
 			return false
 		}
 	}
@@ -551,7 +656,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 	// via SendPreviewStart (first flush), we must still call UpdateMessage
 	// because it may apply different formatting (e.g. Markdown→HTML for
 	// Telegram).
-	if finalText == sp.lastSentText && sp.lastSentViaUpdate && statusFooter == "" {
+	if finalText == sp.lastSentText && sp.lastSentViaUpdate && statusFooter == "" && !sp.buttoned {
 		slog.Debug("stream preview finish: text unchanged and no footer, skipping",
 			"text_len", len(finalText))
 		return true
@@ -570,6 +675,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 	if statusFooter != "" {
 		if sfu, ok := sp.platform.(StatusFooterUpdater); ok {
 			if err := sfu.UpdateMessageWithStatusFooter(sp.ctx, sp.previewMsgID, finalText, statusFooter); err == nil {
+				sp.clearButtonsLocked()
 				slog.Debug("stream preview finish: success via UpdateMessageWithStatusFooter")
 				return true
 			} else {
@@ -580,6 +686,25 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 		finalText = appendReplyFooter(finalText, statusFooter)
 	}
 
+	// When the preview carries a stop button, finalize through the
+	// button-capable updater so the keyboard is removed in the same edit.
+	if sp.buttoned {
+		if bmu, ok := sp.platform.(ButtonMessageUpdater); ok {
+			if err := bmu.UpdateMessageWithButtons(sp.ctx, sp.previewMsgID, finalText, nil); err == nil {
+				sp.buttoned = false
+				slog.Debug("stream preview finish: success via UpdateMessageWithButtons")
+				if sp.pendingStatus != "" {
+					if statusUpdater, ok := sp.platform.(PreviewStatusUpdater); ok {
+						statusUpdater.SetPreviewStatus(sp.previewMsgID, sp.pendingStatus)
+					}
+				}
+				return true
+			} else {
+				slog.Debug("stream preview finish: UpdateMessageWithButtons failed, falling back", "error", err)
+			}
+		}
+	}
+
 	if err := updater.UpdateMessage(sp.ctx, sp.previewMsgID, finalText); err != nil {
 		slog.Debug("stream preview finish: final update FAILED, cleaning up preview", "error", err)
 		// Update failed (e.g. text too long for platform edit API).
@@ -587,6 +712,7 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 		if cleaner, ok := sp.platform.(PreviewCleaner); ok {
 			_ = cleaner.DeletePreviewMessage(sp.ctx, sp.previewMsgID)
 		}
+		sp.buttoned = false
 		return false
 	}
 	if sp.pendingStatus != "" {
@@ -620,6 +746,7 @@ func (sp *streamPreview) detachPreview() {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	sp.previewMsgID = nil
+	sp.buttoned = false
 }
 
 // appendSeparator inserts a paragraph break into the accumulated text without

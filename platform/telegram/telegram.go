@@ -38,6 +38,91 @@ type replyContext struct {
 	messageID int
 }
 
+type callbackPendingKind int
+
+const (
+	callbackPendingReply callbackPendingKind = iota + 1
+	callbackPendingButtons
+	callbackPendingPrompt
+)
+
+type callbackPendingEdit struct {
+	kind        callbackPendingKind
+	content     string
+	buttons     [][]core.ButtonOption
+	prompt      string
+	placeholder string
+}
+
+// callbackReplyState tracks whether an in-place edit of the callback message
+// already happened, so the callback handler can fall back to collapsing the
+// old keyboard only when the command produced no in-place response.
+type callbackReplyState struct {
+	edited    atomic.Bool
+	expiresAt time.Time
+	// deferred is set on strict-inbound callbacks: the handler runs before
+	// durable admission succeeds, so in-place edits are buffered until the
+	// claim result is known (a rejected claim must not alter the card).
+	deferred bool
+	pending  *callbackPendingEdit
+}
+
+type callbackReplyKey struct {
+	chatID    int64
+	messageID int
+}
+
+const callbackReplyStateTTL = 2 * time.Minute
+
+func (p *Platform) registerCallbackReply(chatID int64, messageID int, st *callbackReplyState) {
+	if messageID == 0 {
+		return
+	}
+	st.expiresAt = time.Now().Add(callbackReplyStateTTL)
+	p.callbackMu.Lock()
+	if p.callbackStates == nil {
+		p.callbackStates = make(map[callbackReplyKey]*callbackReplyState)
+	}
+	now := time.Now()
+	for key, old := range p.callbackStates {
+		if now.After(old.expiresAt) {
+			delete(p.callbackStates, key)
+		}
+	}
+	p.callbackStates[callbackReplyKey{chatID: chatID, messageID: messageID}] = st
+	p.callbackMu.Unlock()
+}
+
+// takeCallbackReply returns (and removes) the live callback state for a bot
+// message so the next in-place reply edits it and later unrelated replies do
+// not accidentally keep editing the same message.
+func (p *Platform) takeCallbackReply(chatID int64, messageID int) *callbackReplyState {
+	if messageID == 0 {
+		return nil
+	}
+	key := callbackReplyKey{chatID: chatID, messageID: messageID}
+	p.callbackMu.Lock()
+	defer p.callbackMu.Unlock()
+	st := p.callbackStates[key]
+	if st == nil {
+		return nil
+	}
+	delete(p.callbackStates, key)
+	if time.Now().After(st.expiresAt) {
+		return nil
+	}
+	return st
+}
+
+func (p *Platform) dropCallbackReply(chatID int64, messageID int) {
+	if messageID == 0 {
+		return
+	}
+	p.callbackMu.Lock()
+	delete(p.callbackStates, callbackReplyKey{chatID: chatID, messageID: messageID})
+	p.callbackMu.Unlock()
+}
+
 // telegramBot abstracts the Telegram bot API methods for testability.
 // *tgbot.Bot satisfies this interface.
 type telegramBot interface {
@@ -48,6 +133,7 @@ type telegramBot interface {
 	SendAudio(ctx context.Context, params *tgbot.SendAudioParams) (*models.Message, error)
 	SendChatAction(ctx context.Context, params *tgbot.SendChatActionParams) (bool, error)
 	EditMessageText(ctx context.Context, params *tgbot.EditMessageTextParams) (*models.Message, error)
+	EditMessageReplyMarkup(ctx context.Context, params *tgbot.EditMessageReplyMarkupParams) (*models.Message, error)
 	DeleteMessage(ctx context.Context, params *tgbot.DeleteMessageParams) (bool, error)
 	AnswerCallbackQuery(ctx context.Context, params *tgbot.AnswerCallbackQueryParams) (bool, error)
 	SetMyCommands(ctx context.Context, params *tgbot.SetMyCommandsParams) (bool, error)
@@ -123,6 +209,9 @@ type Platform struct {
 	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
+	inlineUX               bool   // opt-in compact in-place button UX (set by New)
+	callbackMu             sync.Mutex
+	callbackStates         map[callbackReplyKey]*callbackReplyState
 	httpClient             *http.Client
 	offlineMessageMaxAge   time.Duration
 	skippedOfflineMessages atomic.Int64
@@ -271,6 +360,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
+		inlineUX:              true,
 		httpClient:            httpClient,
 		offlineMessageMaxAge:  offlineMessageMaxAge,
 	}, nil
@@ -1142,40 +1232,58 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	// Command callbacks (cmd:/lang en, cmd:/mode yolo, etc.)
 	if strings.HasPrefix(data, "cmd:") {
 		command := strings.TrimPrefix(data, "cmd:")
-
-		origText := msg.Text
-		label := command
-		if strings.HasPrefix(command, core.ResumeChoicePrefix) {
-			// Never echo the opaque, single-use callback token into chat.
-			label = ""
-			if msg.ReplyMarkup != nil {
-				for _, row := range msg.ReplyMarkup.InlineKeyboard {
-					for _, b := range row {
-						if b.CallbackData == data {
-							label = b.Text
-						}
-					}
-				}
-			}
-		}
 		callbackMsg := &core.Message{
 			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
 			UserName: userName, ChatName: chatName, Content: command,
 			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+			FromCallback: true,
 		}
-		if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
+		collapseCallback := func() {
+			editText := msg.Text
+			if label := callbackLabel(msg, data, command); label != "" {
+				editText = msg.Text + "\n\n> " + label
+			}
+			if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
+				ChatID:      chatID,
+				MessageID:   msgID,
+				Text:        editText,
+				ReplyMarkup: emptyMarkup,
+			}); err != nil {
+				slog.Debug("telegram: callback edit failed", "error", err)
+			}
+		}
+		if !p.SupportsInlineUX() {
+			// Legacy adapters/tests: collapse the card before dispatch so the
+			// keyboard is gone even if the handler never replies.
+			if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
+				return
+			}
+			collapseCallback()
+			if !p.strictInbound {
+				p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
+			}
 			return
 		}
-		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
-			ChatID:      chatID,
-			MessageID:   msgID,
-			Text:        origText + "\n\n> " + label,
-			ReplyMarkup: emptyMarkup,
-		}); err != nil {
-			slog.Debug("telegram: callback edit failed", "error", err)
+		// Inline UX: let the handler edit the callback message in place first.
+		// Only when nothing edited it do we collapse it with the clicked label
+		// (never an opaque token) and drop the old keyboard.
+		cbState := &callbackReplyState{deferred: p.strictInbound}
+		p.registerCallbackReply(chatID, msgID, cbState)
+		if p.strictInbound {
+			if !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
+				p.dropCallbackReply(chatID, msgID)
+				p.deliverCallbackPendingAsNew(ctx, chatID, threadID, msgID, cbState)
+				return
+			}
+			p.applyCallbackPending(ctx, chatID, threadID, msgID, cbState)
+			if !cbState.edited.Load() {
+				collapseCallback()
+			}
+			return
 		}
-		if !p.strictInbound {
-			p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
+		p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
+		if !cbState.edited.Load() {
+			collapseCallback()
 		}
 
 		return
@@ -1424,7 +1532,25 @@ type editRichMessageParams struct {
 	ReplyMarkup *models.InlineKeyboardMarkup `json:"reply_markup,omitempty"`
 }
 
+// richAPIAllowed reports whether the direct Bot API rich-message HTTP path
+// should be attempted. A non-native telegramBot implementation (test stub)
+// signals that the stub is the only API surface; a nil bot (tests injecting an
+// httpClient transport) still uses the rich HTTP path.
+func (p *Platform) richAPIAllowed() bool {
+	p.mu.RLock()
+	b := p.bot
+	p.mu.RUnlock()
+	if b == nil {
+		return true
+	}
+	_, ok := b.(*tgbot.Bot)
+	return ok
+}
+
 func (p *Platform) sendRichMessage(ctx context.Context, chatID any, threadID int, replyMsgID int, content string, markup *models.InlineKeyboardMarkup) (*models.Message, error) {
+	if !p.richAPIAllowed() {
+		return nil, fmt.Errorf("telegram: rich api unavailable for non-native bot")
+	}
 	cleanMd := p.formatRichMarkdown(content)
 	isRTL := core.IsRTL(cleanMd)
 
@@ -1497,6 +1623,9 @@ func (p *Platform) formatRichMarkdown(content string) string {
 }
 
 func (p *Platform) editRichMessage(ctx context.Context, chatID any, messageID int, content string, markup *models.InlineKeyboardMarkup) (*models.Message, error) {
+	if !p.richAPIAllowed() {
+		return nil, fmt.Errorf("telegram: rich api unavailable for non-native bot")
+	}
 	cleanMd := p.formatRichMarkdown(content)
 	isRTL := core.IsRTL(cleanMd)
 
@@ -1562,6 +1691,22 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("telegram: invalid reply context type %T", rctx)
+	}
+
+	// Callback replies replace the originating button message in place and
+	// remove its keyboard. If the edit fails (message deleted/too old), fall
+	// back to a normal reply so the user still gets the result.
+	if st := p.takeCallbackReply(rc.chatID, rc.messageID); st != nil {
+		if st.deferred {
+			st.pending = &callbackPendingEdit{kind: callbackPendingReply, content: content}
+			return nil
+		}
+		if err := p.editMessageContentAndMarkup(ctx, rc.chatID, rc.messageID, content, emptyInlineKeyboardMarkup()); err == nil {
+			st.edited.Store(true)
+			return nil
+		} else {
+			slog.Debug("telegram: in-place reply edit failed, sending new reply", "error", err)
+		}
 	}
 
 	// Try native Telegram Bot API 10.x sendRichMessage first
@@ -1812,22 +1957,40 @@ func telegramAudioFileExt(format string) string {
 func (*Platform) SupportsResumeChoices() bool           { return true }
 func (*Platform) SupportsScopedPermissionButtons() bool { return true }
 
-// SendWithButtons sends a message with an inline keyboard.
+// SendWithButtons sends a message with an inline keyboard (or replaces the
+// originating callback message in place when rctx came from a button click).
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("telegram: invalid reply context type %T", rctx)
 	}
 
+	markup := inlineKeyboardMarkupFromOptions(buttons)
 	var rows [][]models.InlineKeyboardButton
-	for _, row := range buttons {
-		var btns []models.InlineKeyboardButton
-		for _, b := range row {
-			btns = append(btns, models.InlineKeyboardButton{Text: b.Text, CallbackData: b.Data})
-		}
-		rows = append(rows, btns)
+	if markup != nil {
+		rows = markup.InlineKeyboard
 	}
-	markup := &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+
+	if st := p.takeCallbackReply(rc.chatID, rc.messageID); st != nil {
+		if st.deferred {
+			st.pending = &callbackPendingEdit{kind: callbackPendingButtons, content: content, buttons: buttons}
+			return nil
+		}
+		editMarkup := markup
+		if editMarkup == nil {
+			editMarkup = emptyInlineKeyboardMarkup()
+		}
+		if err := p.editMessageContentAndMarkup(ctx, rc.chatID, rc.messageID, content, editMarkup); err == nil {
+			st.edited.Store(true)
+			return nil
+		} else {
+			slog.Debug("telegram: in-place buttons edit failed, sending new message", "error", err)
+		}
+	}
+
+	if markup == nil {
+		markup = emptyInlineKeyboardMarkup()
+	}
 
 	// Try native Telegram Bot API 10.x sendRichMessage first
 	if _, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, markup); err == nil {
@@ -2351,6 +2514,304 @@ func sanitizeTelegramCommand(cmd string) string {
 		result = result[:32]
 	}
 	return result
+}
+
+// ── Inline UX capabilities ─────────────────────────────────────────
+
+// SupportsInlineUX opts Telegram into the compact, in-place button UX.
+func (p *Platform) SupportsInlineUX() bool { return p.inlineUX }
+
+func emptyInlineKeyboardMarkup() *models.InlineKeyboardMarkup {
+	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{}}
+}
+
+// inlineKeyboardMarkupFromOptions converts core button rows into Telegram
+// markup. It returns nil when there are no buttons so callers can omit the
+// reply_markup field.
+func inlineKeyboardMarkupFromOptions(buttons [][]core.ButtonOption) *models.InlineKeyboardMarkup {
+	var rows [][]models.InlineKeyboardButton
+	for _, row := range buttons {
+		var btns []models.InlineKeyboardButton
+		for _, b := range row {
+			if b.Text == "" || b.Data == "" {
+				continue
+			}
+			btns = append(btns, models.InlineKeyboardButton{Text: b.Text, CallbackData: b.Data})
+		}
+		if len(btns) > 0 {
+			rows = append(rows, btns)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// callbackLabel returns the human label for a clicked cmd: callback. The
+// clicked button text is preferred over the raw command (P1-1); opaque
+// callback commands never fall back to the raw command string.
+func callbackLabel(msg *models.Message, data, command string) string {
+	if msg.ReplyMarkup != nil {
+		for _, row := range msg.ReplyMarkup.InlineKeyboard {
+			for _, b := range row {
+				if b.CallbackData == data && strings.TrimSpace(b.Text) != "" {
+					return b.Text
+				}
+			}
+		}
+	}
+	if isOpaqueCallbackCommand(command) {
+		return ""
+	}
+	return command
+}
+
+func isOpaqueCallbackCommand(command string) bool {
+	return strings.HasPrefix(command, core.ResumeChoicePrefix) ||
+		strings.HasPrefix(command, "/switch id:") ||
+		strings.HasPrefix(command, "/delete ~")
+}
+
+// editMessageContentAndMarkup replaces the text and inline keyboard of an
+// existing message. markup must be non-nil: pass an empty keyboard to remove
+// the buttons. "message is not modified" is treated as success.
+func (p *Platform) editMessageContentAndMarkup(ctx context.Context, chatID int64, messageID int, content string, markup *models.InlineKeyboardMarkup) error {
+	if markup == nil {
+		markup = emptyInlineKeyboardMarkup()
+	}
+	if _, err := p.editRichMessage(ctx, chatID, messageID, content, markup); err == nil {
+		return nil
+	} else {
+		slog.Debug("telegram: editRichMessage fallback", "error", err)
+	}
+	bot, err := p.connectedBot("edit message")
+	if err != nil {
+		return err
+	}
+	html := core.FormatSmartTelegramHTML(content)
+	params := &tgbot.EditMessageTextParams{
+		ChatID:      chatID,
+		MessageID:   messageID,
+		Text:        html,
+		ParseMode:   models.ParseModeHTML,
+		ReplyMarkup: markup,
+	}
+	if _, err := bot.EditMessageText(ctx, params); err != nil {
+		errMsg := err.Error()
+		if strings.Contains(errMsg, "not modified") {
+			return nil
+		}
+		if strings.Contains(errMsg, "can't parse") {
+			slog.Warn("telegram: HTML rejected by Telegram, editing as plain text",
+				"method", "editMessageContentAndMarkup",
+				"error", errMsg,
+				"html_prefix", truncateForLog(html, 200),
+				"html_len", len(html),
+			)
+			params.Text = content
+			params.ParseMode = ""
+			if _, err2 := bot.EditMessageText(ctx, params); err2 != nil {
+				if strings.Contains(err2.Error(), "not modified") {
+					return nil
+				}
+				return fmt.Errorf("telegram: edit message: %w", err2)
+			}
+			return nil
+		}
+		return fmt.Errorf("telegram: edit message: %w", err)
+	}
+	return nil
+}
+
+func (p *Platform) clearMessageButtonsAt(ctx context.Context, chatID int64, messageID int) error {
+	bot, err := p.connectedBot("clear buttons")
+	if err != nil {
+		return err
+	}
+	_, err = bot.EditMessageReplyMarkup(ctx, &tgbot.EditMessageReplyMarkupParams{
+		ChatID:      chatID,
+		MessageID:   messageID,
+		ReplyMarkup: emptyInlineKeyboardMarkup(),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "not modified") {
+			return nil
+		}
+		return fmt.Errorf("telegram: clear message buttons: %w", err)
+	}
+	return nil
+}
+
+// applyCallbackPending performs the in-place edit buffered while a strict
+// inbound callback was being admitted. Called only after the claim succeeded.
+func (p *Platform) applyCallbackPending(ctx context.Context, chatID int64, threadID, msgID int, st *callbackReplyState) {
+	pe := st.pending
+	if pe == nil {
+		return
+	}
+	st.pending = nil
+	rctx := replyContext{chatID: chatID, threadID: threadID, messageID: msgID}
+	switch pe.kind {
+	case callbackPendingReply:
+		if err := p.editMessageContentAndMarkup(ctx, chatID, msgID, pe.content, emptyInlineKeyboardMarkup()); err == nil {
+			st.edited.Store(true)
+			return
+		}
+		_ = p.Reply(ctx, rctx, pe.content)
+	case callbackPendingButtons:
+		editMarkup := inlineKeyboardMarkupFromOptions(pe.buttons)
+		if editMarkup == nil {
+			editMarkup = emptyInlineKeyboardMarkup()
+		}
+		if err := p.editMessageContentAndMarkup(ctx, chatID, msgID, pe.content, editMarkup); err == nil {
+			st.edited.Store(true)
+			return
+		}
+		_ = p.SendWithButtons(ctx, rctx, pe.content, pe.buttons)
+	case callbackPendingPrompt:
+		if err := p.clearMessageButtonsAt(ctx, chatID, msgID); err == nil {
+			st.edited.Store(true)
+		}
+		_ = p.sendPromptMessage(ctx, rctx, pe.prompt, pe.placeholder)
+	}
+}
+
+// deliverCallbackPendingAsNew delivers a reply buffered during a rejected
+// strict-inbound callback as a normal new message, leaving the old card
+// untouched (a blocked durable claim must not alter controls).
+func (p *Platform) deliverCallbackPendingAsNew(ctx context.Context, chatID int64, threadID, msgID int, st *callbackReplyState) {
+	pe := st.pending
+	if pe == nil {
+		return
+	}
+	st.pending = nil
+	rctx := replyContext{chatID: chatID, threadID: threadID, messageID: msgID}
+	switch pe.kind {
+	case callbackPendingReply:
+		_ = p.Reply(ctx, rctx, pe.content)
+	case callbackPendingButtons:
+		_ = p.SendWithButtons(ctx, rctx, pe.content, pe.buttons)
+	case callbackPendingPrompt:
+		_ = p.sendPromptMessage(ctx, rctx, pe.prompt, pe.placeholder)
+	}
+}
+
+// SendPreviewStartWithButtons starts a preview/progress message with inline
+// buttons (used for the running-task stop button).
+func (p *Platform) SendPreviewStartWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) (any, error) {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return nil, fmt.Errorf("telegram: invalid reply context type %T", rctx)
+	}
+	markup := inlineKeyboardMarkupFromOptions(buttons)
+
+	if msg, err := p.sendRichMessage(ctx, rc.chatID, rc.threadID, 0, content, markup); err == nil && msg != nil {
+		return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: msg.ID}, nil
+	} else {
+		slog.Debug("telegram: sendRichMessage preview with buttons fallback", "error", err)
+	}
+
+	bot, err := p.connectedBot("send preview")
+	if err != nil {
+		return nil, err
+	}
+	html := core.FormatSmartTelegramHTML(content)
+	params := &tgbot.SendMessageParams{
+		ChatID:          rc.chatID,
+		MessageThreadID: rc.threadID,
+		Text:            html,
+		ParseMode:       models.ParseModeHTML,
+		ReplyMarkup:     markup,
+	}
+	sent, err := bot.SendMessage(ctx, params)
+	if err != nil {
+		errMsg := err.Error()
+		if strings.Contains(errMsg, "can't parse") || strings.Contains(errMsg, "message is too long") {
+			params.Text = content
+			params.ParseMode = ""
+			sent, err = bot.SendMessage(ctx, params)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("telegram: send preview: %w", err)
+		}
+	}
+	return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: sent.ID}, nil
+}
+
+// UpdateMessageWithButtons replaces a preview/progress message's content and
+// inline keyboard. An empty buttons slice removes the keyboard.
+func (p *Platform) UpdateMessageWithButtons(ctx context.Context, previewHandle any, content string, buttons [][]core.ButtonOption) error {
+	h, ok := previewHandle.(*telegramPreviewHandle)
+	if !ok {
+		return fmt.Errorf("telegram: invalid preview handle type %T", previewHandle)
+	}
+	markup := inlineKeyboardMarkupFromOptions(buttons)
+	if markup == nil {
+		markup = emptyInlineKeyboardMarkup()
+	}
+	return p.editMessageContentAndMarkup(ctx, h.chatID, h.messageID, content, markup)
+}
+
+// ClearMessageButtons removes only the inline keyboard from a preview/progress
+// message, leaving its text untouched (so a concurrent "stopped" edit survives).
+func (p *Platform) ClearMessageButtons(ctx context.Context, previewHandle any) error {
+	h, ok := previewHandle.(*telegramPreviewHandle)
+	if !ok {
+		return fmt.Errorf("telegram: invalid preview handle type %T", previewHandle)
+	}
+	return p.clearMessageButtonsAt(ctx, h.chatID, h.messageID)
+}
+
+// PromptTextInput sends a ForceReply prompt and returns immediately. The next
+// plain-text reply from the user is delivered to the engine, which resolves
+// the pending prompt (rename / search).
+func (p *Platform) PromptTextInput(ctx context.Context, rctx any, prompt, placeholder string) error {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return fmt.Errorf("telegram: invalid reply context type %T", rctx)
+	}
+	// Coming from a button: drop the old panel's keyboard so it cannot be
+	// tapped again while waiting for the typed reply.
+	if st := p.takeCallbackReply(rc.chatID, rc.messageID); st != nil {
+		if st.deferred {
+			st.pending = &callbackPendingEdit{kind: callbackPendingPrompt, prompt: prompt, placeholder: placeholder}
+			return nil
+		}
+		if err := p.clearMessageButtonsAt(ctx, rc.chatID, rc.messageID); err == nil {
+			st.edited.Store(true)
+		}
+	}
+	return p.sendPromptMessage(ctx, rc, prompt, placeholder)
+}
+
+func (p *Platform) sendPromptMessage(ctx context.Context, rc replyContext, prompt, placeholder string) error {
+	bot, err := p.connectedBot("prompt text input")
+	if err != nil {
+		return err
+	}
+	params := &tgbot.SendMessageParams{
+		ChatID:          rc.chatID,
+		MessageThreadID: rc.threadID,
+		Text:            core.FormatSmartTelegramHTML(prompt),
+		ParseMode:       models.ParseModeHTML,
+		ReplyMarkup: &models.ForceReply{
+			ForceReply:            true,
+			InputFieldPlaceholder: truncateForLog(placeholder, 64),
+		},
+	}
+	if _, err := bot.SendMessage(ctx, params); err != nil {
+		if strings.Contains(err.Error(), "can't parse") {
+			params.Text = prompt
+			params.ParseMode = ""
+			if _, err2 := bot.SendMessage(ctx, params); err2 != nil {
+				return fmt.Errorf("telegram: prompt input: %w", err2)
+			}
+			return nil
+		}
+		return fmt.Errorf("telegram: prompt input: %w", err)
+	}
+	return nil
 }
 
 var _ core.AudioSender = (*Platform)(nil)

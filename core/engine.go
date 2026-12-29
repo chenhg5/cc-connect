@@ -747,14 +747,19 @@ type interactiveState struct {
 	// terminal EventResult pair for the same turn. stoppedByUser makes
 	// /bg stop authoritative: the cancelled turn must not deliver again or
 	// overwrite the persisted Stopped status.
-	completionDelivered    bool
-	stoppedByUser          bool
+	completionDelivered bool
+	stoppedByUser       bool
+	// stopButtonConfirmed is set when an inline stop button successfully
+	// stopped this turn; its callback reply already turned the originating
+	// progress/preview message into the "stopped" confirmation.
+	stopButtonConfirmed    bool
 	typingStop             *typingStopHandle // nil when no indicator is running
 	sideText               string
 	silentEmpty            bool // suppress fallback reply for an empty synthetic turn
 	deleteMode             *deleteModeState
 	modelSwitch            *modelSwitchState
 	pendingProviderAdd     *pendingProviderAddState
+	pendingTextInput       *pendingTextInputState
 	lastAutoCompressAt     time.Time
 	lastAutoCompressTokens int
 
@@ -1033,6 +1038,10 @@ type deleteModeState struct {
 	phase       string
 	hint        string
 	result      string
+	// inlineScope scopes button tokens rendered for the non-card inline
+	// multi-select flow (Telegram). Rotating it invalidates old buttons from a
+	// previous delete session.
+	inlineScope string
 }
 
 type modelSwitchState struct {
@@ -4175,6 +4184,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		}
 	}
 
+	// Pending text-input prompt (ForceReply rename / search)
+	if !strictVoicePrompt && e.handlePendingTextInput(p, msg, content, interactiveKey) {
+		return
+	}
+
 	// Pending provider add (card-driven multi-step flow)
 	if !strictVoicePrompt && e.handlePendingProviderAdd(p, msg, content, interactiveKey) {
 		return
@@ -5637,6 +5651,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.currentQuestion = truncateLaneQuestion(msg.Content)
 	state.completionDelivered = false
 	state.stoppedByUser = false
+	state.stopButtonConfirmed = false
 	state.mu.Unlock()
 	state.background.Store(laneBackground)
 
@@ -7882,8 +7897,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 	}
 	resetNarration()
+	turnStop := &turnStopState{state: state}
 	sp := newStreamPreview(previewCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
+	e.attachTurnStopButtons(state.platform, state, turnStop, cp, sp)
+	defer func() {
+		cp.DetachButtons()
+		sp.DetachButtons()
+	}()
 	// sendSegment surfaces a text segment that a tool call, thinking block
 	// or permission prompt ended: as messages of its own, or with narration
 	// "progress" as an update in the progress card.
@@ -9695,10 +9716,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
 				resetNarration()
+				state.mu.Lock()
+				state.stopButtonConfirmed = false
+				state.mu.Unlock()
+				turnStop = &turnStopState{state: state}
 				sp = newStreamPreview(previewCfg, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				sp.setSuppressed(&state.background)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
 				cp.setSuppressed(&state.background)
+				e.attachTurnStopButtons(queued.platform, state, turnStop, cp, sp)
 
 				// Reset streaming card state for the next turn
 				streamCard = nil
@@ -11169,6 +11195,10 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
 	args := parts[1:]
 
+	// Any slash command supersedes a pending ForceReply prompt so the prompt
+	// cannot capture a later unrelated message.
+	e.clearPendingTextInput(e.interactiveKeyForMessage(msg))
+
 	cmdID := e.resolveBuiltinCommandID(p, msg, cmd)
 
 	// An existing shared task must still be stoppable and its owner must
@@ -11253,7 +11283,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	case "cancel":
 		e.cmdCancel(p, msg)
 	case "help":
-		e.cmdHelp(p, msg)
+		e.cmdHelpWithArgs(p, msg, args)
 	case "start":
 		e.cmdStart(p, msg)
 	case "version":
@@ -11725,7 +11755,7 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 }
 
 func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
-	_, sessions, interactiveKey, err := e.commandContext(p, msg)
+	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
@@ -11764,6 +11794,8 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	// or history, so its next turn starts fresh; clearing the old object would
 	// make /search and /switch unable to recover the task the user left.
 	old := sessions.GetOrCreateActive(e.messageLaneKey(msg))
+	oldID := old.ID
+	oldAgentID := old.GetAgentSessionID()
 	sessions.NewSession(e.messageLaneKey(msg), name)
 	e.interactiveMu.Unlock()
 
@@ -11790,6 +11822,39 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	if previousBusy || queuedDropped > 0 {
 		slog.Info("cmdNew: previous work reset", "session", old.ID, "was_busy", previousBusy,
 			"close_unconfirmed", closeUnconfirmed, "queued_dropped", queuedDropped)
+	}
+	if supportsInlineUX(p) {
+		// Offer a one-tap way back to the session just archived, plus the
+		// session list. Only include the undo button when the old session is
+		// actually resolvable through the same picker token path as /list.
+		laneKey := e.messageLaneKey(msg)
+		undoID := ""
+		if agentSessions, listErr := e.listCommandSessions(agent, sessions, laneKey); listErr == nil {
+			wantID := localSessionPrefix + oldID
+			if oldAgentID != "" {
+				wantID = oldAgentID
+			}
+			for _, s := range agentSessions {
+				if s.ID == wantID {
+					undoID = s.ID
+					break
+				}
+			}
+		}
+		var buttons [][]ButtonOption
+		if undoID != "" {
+			data := "cmd:/switch " + sessionPickerQuery(sessions, undoID)
+			if buttonDataFits(data) {
+				buttons = append(buttons, []ButtonOption{{Text: e.i18n.T(MsgBtnUndoNew), Data: data}})
+			}
+		}
+		if b, ok := btnIfFits(e.i18n.T(MsgBtnBackToList), "cmd:/list"); ok {
+			buttons = append(buttons, []ButtonOption{b})
+		}
+		if len(buttons) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, reply, buttons)
+			return
+		}
 	}
 	e.reply(p, msg.ReplyCtx, reply)
 }
@@ -11875,6 +11940,10 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 	}
 
 	if !supportsCards(p) {
+		if supportsInlineUX(p) {
+			e.cmdListInline(p, msg, args)
+			return
+		}
 		agentSessions, err := e.listCommandSessions(agent, sessions, e.messageLaneKey(msg))
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgListError), err))
@@ -11907,6 +11976,8 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		agentName := agent.Name()
 		activeSession := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 		activeAgentID := activeSession.GetAgentSessionID()
+		_, supportsInline := p.(InlineButtonSender)
+		var buttons [][]ButtonOption
 
 		var sb strings.Builder
 		if totalPages > 1 {
@@ -11935,12 +12006,39 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 			}
 			sb.WriteString(fmt.Sprintf("%s **%d.** %s · **%d** msgs · %s\n",
 				marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")))
+			if supportsInline {
+				label := fmt.Sprintf("#%d %s", i+1, truncateRunes(displayName, 30))
+				if marker == "▶" {
+					label = "▶ " + label
+				}
+				buttons = append(buttons, []ButtonOption{{
+					Text: label,
+					Data: "cmd:/switch " + sessionPickerQuery(sessions, s.ID),
+				}})
+			}
 		}
 		if totalPages > 1 {
 			sb.WriteString(fmt.Sprintf(e.i18n.T(MsgListPageHint), page, totalPages))
+			if supportsInline {
+				var nav []ButtonOption
+				if page > 1 {
+					nav = append(nav, ButtonOption{Text: e.i18n.T(MsgCardPrev), Data: fmt.Sprintf("cmd:/list %d", page-1)})
+				}
+				if page < totalPages {
+					nav = append(nav, ButtonOption{Text: e.i18n.T(MsgCardNext), Data: fmt.Sprintf("cmd:/list %d", page+1)})
+				}
+				if len(nav) > 0 {
+					buttons = append(buttons, nav)
+				}
+			}
 		}
-		sb.WriteString(e.i18n.T(MsgListSwitchHint))
-		e.reply(p, msg.ReplyCtx, sb.String())
+		if supportsInline {
+			sb.WriteString(e.i18n.T(MsgListButtonHint))
+			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+		} else {
+			sb.WriteString(e.i18n.T(MsgListSwitchHint))
+			e.reply(p, msg.ReplyCtx, sb.String())
+		}
 		return
 	}
 
@@ -11978,6 +12076,13 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	}
 	matched := e.matchSession(agentSessions, sessions, query)
 	if matched == nil {
+		if isSessionPickerQuery(query) {
+			// The button came from an older list (or the workspace/session
+			// store rotated). Never echo the opaque token back; offer a
+			// one-tap refresh instead so a stale button is not a dead end.
+			e.replyStaleList(p, msg, e.i18n.T(MsgListStale), "cmd:/list")
+			return
+		}
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSwitchNoMatch), query))
 		return
 	}
@@ -12001,6 +12106,14 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		// Same ordering as the agent-session path below: a failed switch must
 		// not tear down the interaction that is still running in this chat.
 		e.cleanupInteractiveStateAfterSwitch(interactiveKey)
+		if supportsInlineUX(p) {
+			displayName := matched.Summary
+			if name := sessions.GetSessionName(matched.ID); name != "" {
+				displayName = name
+			}
+			e.replySwitchSuccessInline(p, msg, displayName, matched.MessageCount)
+			return
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSwitchSuccess, matched.Summary, localID, matched.MessageCount))
 		return
 	}
@@ -12037,6 +12150,10 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	displayName := sessions.GetSessionName(matched.ID)
 	if displayName == "" {
 		displayName = matched.Summary
+	}
+	if supportsInlineUX(p) {
+		e.replySwitchSuccessInline(p, msg, displayName, matched.MessageCount)
+		return
 	}
 	e.reply(p, msg.ReplyCtx,
 		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount))
@@ -13360,6 +13477,10 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 			e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(e.messageLaneKey(msg), 1))
 			return
 		}
+		if supportsInlineUX(p) {
+			e.renderDirInlinePanel(p, msg, currentDir)
+			return
+		}
 		var sb strings.Builder
 		sb.WriteString(e.i18n.Tf(MsgDirCurrent, currentDir))
 
@@ -13393,6 +13514,10 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 
 	errMsg, successMsg := e.dirApply(agent, sessions, interactiveKey, e.messageLaneKey(msg), args)
 	if errMsg != "" {
+		if supportsInlineUX(p) && msg.FromCallback {
+			e.replyStaleList(p, msg, errMsg, "cmd:/dir")
+			return
+		}
 		e.reply(p, msg.ReplyCtx, errMsg)
 		return
 	}
@@ -13400,11 +13525,20 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 		e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(e.messageLaneKey(msg), 1))
 		return
 	}
+	if supportsInlineUX(p) && msg.FromCallback {
+		// Re-render the panel in place so the ▶ marker and history order
+		// reflect the directory just selected.
+		e.renderDirInlinePanel(p, msg, switcher.GetWorkDir())
+		return
+	}
 	e.reply(p, msg.ReplyCtx, successMsg)
 }
 
 func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 	if len(args) == 0 {
+		if supportsInlineUX(p) && e.promptForSessionName(p, msg) {
+			return
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameUsage))
 		return
 	}
@@ -13484,6 +13618,24 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 		text := e.currentSessionContent(agent, sessions, s)
 		if hint := e.recoveryHint(msg.UserID); hint != "" {
 			text += "\n\n" + hint
+		}
+		if supportsInlineUX(p) {
+			var buttons [][]ButtonOption
+			var row1, row2 []ButtonOption
+			row1 = appendButton(row1, e.i18n.T(MsgBtnSwitchSession), "cmd:/list")
+			row1 = appendButton(row1, e.i18n.T(MsgBtnRename), "cmd:/name")
+			row2 = appendButton(row2, e.i18n.T(MsgBtnHistory), "cmd:/history")
+			row2 = appendButton(row2, e.i18n.T(MsgBtnNewSession), "cmd:/new")
+			if len(row1) > 0 {
+				buttons = append(buttons, row1)
+			}
+			if len(row2) > 0 {
+				buttons = append(buttons, row2)
+			}
+			if len(buttons) > 0 {
+				e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
+				return
+			}
 		}
 		e.reply(p, msg.ReplyCtx, text)
 		return
@@ -14308,7 +14460,15 @@ func langDisplayName(lang Language) string {
 }
 
 func (e *Engine) cmdHelp(p Platform, msg *Message) {
+	e.cmdHelpWithArgs(p, msg, nil)
+}
+
+func (e *Engine) cmdHelpWithArgs(p Platform, msg *Message, args []string) {
 	if !supportsCards(p) {
+		if supportsInlineUX(p) {
+			e.replyHelpInline(p, msg, args)
+			return
+		}
 		text := e.i18n.T(MsgHelp)
 		if e.backgroundCommandsAvailable() {
 			text += "\n\n/bg [list|show <n>|history [page]|stop <n>|allow|deny <n>]\n  " + e.i18n.T(MsgBuiltinCmdBg) +
@@ -14337,7 +14497,27 @@ func (e *Engine) cmdStart(p Platform, msg *Message) {
 	if name == "" {
 		name = e.agent.Name()
 	}
-	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgWelcome), name))
+	text := fmt.Sprintf(e.i18n.T(MsgWelcome), name)
+	if supportsInlineUX(p) {
+		var buttons [][]ButtonOption
+		var row []ButtonOption
+		row = appendButton(row, e.i18n.T(MsgBtnBackToList), "cmd:/list")
+		row = appendButton(row, e.i18n.T(MsgBtnNewSession), "cmd:/new")
+		if len(row) > 0 {
+			buttons = append(buttons, row)
+		}
+		row = nil
+		row = appendButton(row, e.i18n.T(MsgBtnHistory), "cmd:/history")
+		row = appendButton(row, e.i18n.T(MsgBtnHelp), "cmd:/help")
+		if len(row) > 0 {
+			buttons = append(buttons, row)
+		}
+		if len(buttons) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
+			return
+		}
+	}
+	e.reply(p, msg.ReplyCtx, text)
 }
 
 const defaultHelpGroup = "session"
@@ -15800,30 +15980,53 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 			sideStopped = e.stopInteractiveSession(interactiveKey+webSideRunMarker+activeID, p, msg.ReplyCtx)
 		}
 	}
-	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
-		// Fallback: try suffix scan in case interactiveKeyForSessionKey
-		// resolved a different key than the one used to store the state
-		// (e.g. workspace binding lookup inconsistency).
-		if found := e.findInteractiveKeyForSession(e.messageLaneKey(msg)); found != "" && found != iKey {
-			if e.stopInteractiveSession(found, p, msg.ReplyCtx) {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
-				return
-			}
+	markCallbackStop := func(st *interactiveState, on bool) {
+		if !msg.FromCallback || st == nil {
+			return
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
-				return
-			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
-		}
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
+		st.mu.Lock()
+		st.stopButtonConfirmed = on
+		st.mu.Unlock()
+	}
+	var cbState *interactiveState
+	if msg.FromCallback {
+		cbState = e.lookupInteractiveState(iKey)
+		// Set the flag before cancelling so the turn goroutine cannot discard
+		// or overwrite the progress message while we are about to turn it into
+		// the "stopped" confirmation. Cleared again if no stop succeeded.
+		markCallbackStop(cbState, true)
+	}
+	if e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
 		return
 	}
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+	// Fallback: try suffix scan in case interactiveKeyForSessionKey
+	// resolved a different key than the one used to store the state
+	// (e.g. workspace binding lookup inconsistency).
+	if found := e.findInteractiveKeyForSession(e.messageLaneKey(msg)); found != "" && found != iKey {
+		var foundState *interactiveState
+		if msg.FromCallback {
+			foundState = e.lookupInteractiveState(found)
+			markCallbackStop(foundState, true)
+		}
+		if e.stopInteractiveSession(found, p, msg.ReplyCtx) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		markCallbackStop(foundState, false)
+	}
+	if sideStopped {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		return
+	}
+	if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+		if n := e.stopRelayTurns(platform, chatID); n > 0 {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
+			return
+		}
+	}
+	markCallbackStop(cbState, false)
+	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 }
 
 // stopRelayTurns stops live relay turns running in the current group. Relay
@@ -16809,6 +17012,12 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 			sb.WriteString(fmt.Sprintf("%s%s\n", marker, detail))
 		}
 		sb.WriteString("\n" + e.i18n.T(MsgProviderSwitchHint))
+		if supportsInlineUX(p) {
+			if buttons := e.providerInlineButtons(providers, current); len(buttons) > 0 {
+				e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+				return
+			}
+		}
 		e.reply(p, msg.ReplyCtx, sb.String())
 		return
 	}
@@ -16840,6 +17049,12 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 			sb.WriteString(fmt.Sprintf("%s%s\n", marker, detail))
 		}
 		sb.WriteString("\n" + e.i18n.T(MsgProviderSwitchHint))
+		if supportsInlineUX(p) {
+			if buttons := e.providerInlineButtons(providers, current); len(buttons) > 0 {
+				e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+				return
+			}
+		}
 		e.reply(p, msg.ReplyCtx, sb.String())
 
 	case "add":
@@ -16872,6 +17087,12 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 			s.ClearHistory()
 			s.SetActiveProvider("")
 			sessions.Save()
+		}
+		if supportsInlineUX(p) && msg.FromCallback {
+			e.replyWithButtons(p, msg.ReplyCtx, e.i18n.T(MsgProviderCleared), [][]ButtonOption{{
+				{Text: e.i18n.T(MsgCardBack), Data: "cmd:/provider"},
+			}})
+			return
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProviderCleared))
 
@@ -16983,7 +17204,7 @@ func (e *Engine) resetAllSessions() {
 func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManager, switcher ProviderSwitcher, name string) {
 	agent, _ := switcher.(Agent)
 	if !e.switchProviderOnAgent(agent, sessions, name) {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
+		e.replyStaleEntity(p, msg, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name), "cmd:/provider")
 		return
 	}
 	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
@@ -17000,6 +17221,16 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 	s.SetActiveProvider(name)
 	sessions.Save()
 
+	if supportsInlineUX(p) && msg.FromCallback {
+		text := fmt.Sprintf(e.i18n.T(MsgProviderSwitched), name)
+		if pinned := e.pinnedModelMissingFromProvider(s, switcher.GetActiveProvider()); pinned != "" && !pinnedModelServedElsewhere(switcher, pinned) {
+			text += "\n\n" + e.i18n.Tf(MsgModelSessionPinNotOnProvider, pinned, name)
+		}
+		e.replyWithButtons(p, msg.ReplyCtx, text, [][]ButtonOption{{
+			{Text: e.i18n.T(MsgCardBack), Data: "cmd:/provider"},
+		}})
+		return
+	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderSwitched), name))
 	if pinned := e.pinnedModelMissingFromProvider(s, switcher.GetActiveProvider()); pinned != "" && !pinnedModelServedElsewhere(switcher, pinned) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelSessionPinNotOnProvider, pinned, name))
@@ -20619,6 +20850,12 @@ func (e *Engine) cmdCronList(p Platform, msg *Message) {
 	}
 
 	sb.WriteString(fmt.Sprintf("\n%s", e.i18n.T(MsgCronListFooter)))
+	if supportsInlineUX(p) {
+		if buttons := e.cronListButtons(jobs); len(buttons) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			return
+		}
+	}
 	e.reply(p, msg.ReplyCtx, sb.String())
 }
 
@@ -20648,6 +20885,12 @@ func (e *Engine) cmdCronExec(p Platform, msg *Message, args []string) {
 		}
 		return
 	}
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.replyWithButtons(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronTriggered), id), [][]ButtonOption{{
+			{Text: e.i18n.T(MsgCardBack), Data: "cmd:/cron"},
+		}})
+		return
+	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronTriggered), id))
 }
 
@@ -20657,11 +20900,35 @@ func (e *Engine) cmdCronDel(p Platform, msg *Message, args []string) {
 		return
 	}
 	id := args[0]
+	confirmed := len(args) > 1 && args[1] == "confirm"
+	if supportsInlineUX(p) && msg.FromCallback && !confirmed {
+		desc := "ID: " + id
+		if job := e.cronScheduler.store.Get(id); job != nil {
+			desc = cronJobDesc(job) + "\nID: " + id
+		}
+		buttons := e.cronDeleteConfirmButtons(id)
+		e.replyWithButtons(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteCron), desc), buttons)
+		return
+	}
 	if e.cronScheduler.RemoveJob(id) {
+		if supportsInlineUX(p) && msg.FromCallback {
+			e.cmdCronList(p, msg)
+			return
+		}
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronDeleted), id))
 	} else {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
+		e.replyStaleEntity(p, msg, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id), "cmd:/cron")
 	}
+}
+
+func (e *Engine) cronDeleteConfirmButtons(id string) [][]ButtonOption {
+	var row []ButtonOption
+	row = appendButton(row, e.i18n.T(MsgDeleteModeConfirmButton), "cmd:/cron delete "+id+" confirm")
+	row = appendButton(row, e.i18n.T(MsgDeleteModeCancel), "cmd:/cron")
+	if len(row) == 0 {
+		return nil
+	}
+	return [][]ButtonOption{row}
 }
 
 func (e *Engine) cmdCronToggle(p Platform, msg *Message, args []string, enable bool) {
@@ -20680,6 +20947,10 @@ func (e *Engine) cmdCronToggle(p Platform, msg *Message, args []string, enable b
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
 	}
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.cmdCronList(p, msg)
+		return
+	}
 	if enable {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronEnabled), id))
 	} else {
@@ -20695,6 +20966,10 @@ func (e *Engine) cmdCronMute(p Platform, msg *Message, args []string, mute bool)
 	id := args[0]
 	if !e.cronScheduler.Store().SetMute(id, mute) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCronNotFound), id))
+		return
+	}
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.cmdCronList(p, msg)
 		return
 	}
 	if mute {
@@ -20870,6 +21145,12 @@ func (e *Engine) cmdTimerList(p Platform, msg *Message) {
 	}
 
 	fmt.Fprintf(&sb, "\n%s", e.i18n.T(MsgTimerListFooter))
+	if supportsInlineUX(p) {
+		if buttons := e.timerListButtons(filtered); len(buttons) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			return
+		}
+	}
 	e.reply(p, msg.ReplyCtx, sb.String())
 }
 
@@ -20879,8 +21160,28 @@ func (e *Engine) cmdTimerDel(p Platform, msg *Message, args []string) {
 		return
 	}
 	id := args[0]
+	confirmed := len(args) > 1 && args[1] == "confirm"
+	if supportsInlineUX(p) && msg.FromCallback && !confirmed {
+		desc := "ID: " + id
+		if job := e.timerScheduler.Store().Get(id); job != nil {
+			desc = timerJobDesc(job) + "\nID: " + id
+		}
+		var row []ButtonOption
+		row = appendButton(row, e.i18n.T(MsgDeleteModeConfirmButton), "cmd:/timer delete "+id+" confirm")
+		row = appendButton(row, e.i18n.T(MsgDeleteModeCancel), "cmd:/timer")
+		if len(row) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteTimer), desc), [][]ButtonOption{row})
+			return
+		}
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteTimer), desc))
+		return
+	}
 	if !e.timerScheduler.RemoveJob(id) {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTimerNotFound))
+		e.replyStaleEntity(p, msg, e.i18n.T(MsgTimerNotFound), "cmd:/timer")
+		return
+	}
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.cmdTimerList(p, msg)
 		return
 	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgTimerDeleted), id))
@@ -20894,6 +21195,10 @@ func (e *Engine) cmdTimerMute(p Platform, msg *Message, args []string, mute bool
 	id := args[0]
 	if !e.timerScheduler.SetMute(id, mute) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTimerNotFound))
+		return
+	}
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.cmdTimerList(p, msg)
 		return
 	}
 	if mute {
@@ -21251,7 +21556,7 @@ func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
 	}
 
 	sub := matchSubCommand(strings.ToLower(args[0]), []string{
-		"list", "add", "addexec", "del", "delete", "rm", "remove",
+		"list", "add", "addexec", "del", "delete", "rm", "remove", "exec", "run",
 	})
 	switch sub {
 	case "list":
@@ -21262,9 +21567,34 @@ func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
 		e.cmdCommandsAddExec(p, msg, args[1:])
 	case "del", "delete", "rm", "remove":
 		e.cmdCommandsDel(p, msg, args[1:])
+	case "exec", "run":
+		e.cmdCommandsExec(p, msg, args[1:])
 	default:
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCommandsUsage))
 	}
+}
+
+// cmdCommandsExec runs a custom command from a button callback (or typed
+// /commands exec <name>) through the same execution path as typing it.
+func (e *Engine) cmdCommandsExec(p Platform, msg *Message, args []string) {
+	if len(args) == 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCommandsUsage))
+		return
+	}
+	name := strings.ToLower(args[0])
+	custom, ok := e.commands.Resolve(name)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCommandsNotFound), name))
+		return
+	}
+	if e.disabledCmdsFor(msg.UserID)[strings.ToLower(custom.Name)] {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCommandDisabled), "/"+custom.Name))
+		return
+	}
+	slog.Info("audit: command_executed",
+		"user_id", msg.UserID, "platform", msg.Platform,
+		"project", e.name, "command", custom.Name, "type", "custom", "via", "button")
+	e.executeCustomCommand(p, msg, custom, args[1:])
 }
 
 func (e *Engine) cmdCommandsList(p Platform, msg *Message) {
@@ -21300,6 +21630,12 @@ func (e *Engine) cmdCommandsList(p Platform, msg *Message) {
 	}
 
 	sb.WriteString(e.i18n.T(MsgCommandsHint))
+	if supportsInlineUX(p) {
+		if buttons := e.commandsListButtons(cmds); len(buttons) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			return
+		}
+	}
 	e.reply(p, msg.ReplyCtx, sb.String())
 }
 
@@ -21387,9 +21723,23 @@ func (e *Engine) cmdCommandsDel(p Platform, msg *Message, args []string) {
 		return
 	}
 	name := strings.ToLower(args[0])
+	confirmed := len(args) > 1 && args[1] == "confirm"
+	if supportsInlineUX(p) && msg.FromCallback && !confirmed {
+		confirmData := "cmd:/commands del " + name + " confirm"
+		cancelData := "cmd:/commands"
+		if buttonDataFits(confirmData) && buttonDataFits(cancelData) {
+			e.replyWithButtons(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteCommand), name), [][]ButtonOption{{
+				{Text: e.i18n.T(MsgDeleteModeConfirmButton), Data: confirmData},
+				{Text: e.i18n.T(MsgDeleteModeCancel), Data: cancelData},
+			}})
+			return
+		}
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteCommand), name))
+		return
+	}
 
 	if !e.commands.Remove(name) {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCommandsNotFound), name))
+		e.replyStaleEntity(p, msg, fmt.Sprintf(e.i18n.T(MsgCommandsNotFound), name), "cmd:/commands")
 		return
 	}
 
@@ -21399,6 +21749,10 @@ func (e *Engine) cmdCommandsDel(p Platform, msg *Message, args []string) {
 		}
 	}
 
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.cmdCommandsList(p, msg)
+		return
+	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCommandsDeleted), name))
 }
 
@@ -21658,6 +22012,12 @@ func (e *Engine) cmdConfig(p Platform, msg *Message, args []string) {
 				sb.WriteString(fmt.Sprintf("`%s` = `%s`\n  %s\n\n", item.key, item.getFunc(), item.description(isZh)))
 			}
 			sb.WriteString(e.i18n.T(MsgConfigHint))
+			if supportsInlineUX(p) {
+				if buttons := e.configInlineButtons(); len(buttons) > 0 {
+					e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+					return
+				}
+			}
 			e.reply(p, msg.ReplyCtx, sb.String())
 			return
 		}
@@ -21701,6 +22061,10 @@ func (e *Engine) cmdConfig(p Platform, msg *Message, args []string) {
 					e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 					return
 				}
+				if supportsInlineUX(p) && msg.FromCallback {
+					e.cmdConfig(p, msg, nil)
+					return
+				}
 				e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgConfigUpdated, key, item.getFunc()))
 				return
 			}
@@ -21714,6 +22078,10 @@ func (e *Engine) cmdConfig(p Platform, msg *Message, args []string) {
 				if len(args) >= 2 {
 					if err := item.setFunc(args[1]); err != nil {
 						e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
+						return
+					}
+					if supportsInlineUX(p) && msg.FromCallback {
+						e.cmdConfig(p, msg, nil)
 						return
 					}
 					e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgConfigUpdated, key, item.getFunc()))
@@ -21928,27 +22296,39 @@ func (e *Engine) cmdAlias(p Platform, msg *Message, args []string) {
 
 func (e *Engine) cmdAliasList(p Platform, msg *Message) {
 	e.aliasMu.RLock()
-	defer e.aliasMu.RUnlock()
-
-	if len(e.aliases) == 0 {
+	count := len(e.aliases)
+	if count == 0 {
+		e.aliasMu.RUnlock()
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgAliasEmpty))
 		return
 	}
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf(e.i18n.T(MsgAliasListHeader), len(e.aliases)))
-	sb.WriteString("\n")
-
-	names := make([]string, 0, len(e.aliases))
+	names := make([]string, 0, count)
 	for n := range e.aliases {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-
+	aliases := make(map[string]string, count)
+	lines := make([]string, 0, count)
 	for _, n := range names {
-		sb.WriteString(fmt.Sprintf("  %s → %s\n", n, e.aliases[n]))
+		aliases[n] = e.aliases[n]
+		lines = append(lines, fmt.Sprintf("  %s → %s\n", n, e.aliases[n]))
 	}
-	e.reply(p, msg.ReplyCtx, strings.TrimRight(sb.String(), "\n"))
+	e.aliasMu.RUnlock()
+
+	var sb strings.Builder
+	sb.WriteString(e.i18n.Tf(MsgAliasListHeader, count))
+	sb.WriteString("\n")
+	for _, line := range lines {
+		sb.WriteString(line)
+	}
+	body := strings.TrimRight(sb.String(), "\n")
+	if supportsInlineUX(p) {
+		if buttons := e.aliasListButtons(names, aliases); len(buttons) > 0 {
+			e.replyWithButtons(p, msg.ReplyCtx, body, buttons)
+			return
+		}
+	}
+	e.reply(p, msg.ReplyCtx, body)
 }
 
 func (e *Engine) cmdAliasAdd(p Platform, msg *Message, args []string) {
@@ -21981,6 +22361,20 @@ func (e *Engine) cmdAliasDel(p Platform, msg *Message, args []string) {
 		return
 	}
 	name := args[0]
+	confirmed := len(args) > 1 && args[1] == "confirm"
+	if supportsInlineUX(p) && msg.FromCallback && !confirmed {
+		confirmData := "cmd:/alias del " + name + " confirm"
+		cancelData := "cmd:/alias"
+		if buttonDataFits(confirmData) && buttonDataFits(cancelData) {
+			e.replyWithButtons(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteAlias), name), [][]ButtonOption{{
+				{Text: e.i18n.T(MsgDeleteModeConfirmButton), Data: confirmData},
+				{Text: e.i18n.T(MsgDeleteModeCancel), Data: cancelData},
+			}})
+			return
+		}
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgConfirmDeleteAlias), name))
+		return
+	}
 
 	e.aliasMu.Lock()
 	_, exists := e.aliases[name]
@@ -21990,7 +22384,7 @@ func (e *Engine) cmdAliasDel(p Platform, msg *Message, args []string) {
 	e.aliasMu.Unlock()
 
 	if !exists {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAliasNotFound), name))
+		e.replyStaleEntity(p, msg, fmt.Sprintf(e.i18n.T(MsgAliasNotFound), name), "cmd:/alias")
 		return
 	}
 
@@ -22000,6 +22394,10 @@ func (e *Engine) cmdAliasDel(p Platform, msg *Message, args []string) {
 		}
 	}
 
+	if supportsInlineUX(p) && msg.FromCallback {
+		e.cmdAliasList(p, msg)
+		return
+	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgAliasDeleted), name))
 }
 
@@ -22019,6 +22417,19 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		if supportsCards(p) {
 			_ = e.getOrCreateDeleteModeState(e.messageLaneKey(msg), p, msg.ReplyCtx)
 			e.replyWithCard(p, msg.ReplyCtx, e.renderDeleteModeCard(e.messageLaneKey(msg)))
+			return
+		}
+		if supportsInlineUX(p) {
+			e.startInlineDelete(p, msg)
+			return
+		}
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDeleteUsage))
+		return
+	}
+	// Internal callbacks of the inline multi-select flow (cmd:/delete ~...).
+	if strings.HasPrefix(args[0], "~") {
+		if supportsInlineUX(p) && !supportsCards(p) {
+			e.handleInlineDeleteAction(p, msg, args)
 			return
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDeleteUsage))

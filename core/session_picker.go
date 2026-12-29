@@ -35,6 +35,19 @@ func sessionPickerQuery(sm *SessionManager, id string) string {
 	return "id:" + sm.pickerScopeID() + ":" + sessionPickerID(id)
 }
 
+// isSessionPickerQuery reports whether query has the generated opaque shape
+// ("id:<scope>:<hash>"). Ordinary custom names such as "id:my draft" are not
+// matched. Used to distinguish an expired/outdated button from a typed query
+// so the former can offer a refresh button without echoing the token.
+func isSessionPickerQuery(query string) bool {
+	ref, explicit := strings.CutPrefix(query, "id:")
+	if !explicit {
+		return false
+	}
+	scope, id, valid := strings.Cut(ref, ":")
+	return valid && len(scope) >= 24 && len(scope) <= 32 && len(id) == 16
+}
+
 func matchSessionPicker(candidates []AgentSessionInfo, sm *SessionManager, query string) (*AgentSessionInfo, bool) {
 	ref, explicit := strings.CutPrefix(query, "id:")
 	if !explicit {
