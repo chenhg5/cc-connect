@@ -2225,6 +2225,128 @@ func TestCUJ_C6_ModeSwitchAcknowledged(t *testing.T) {
 	}
 }
 
+// CUJ-C9 · Multi-workspace group chat: the /mode card must describe and switch
+// the workspace agent, not the global one.
+//
+// Regression for the reported bug: in multi-workspace mode the /mode card
+// action and renderer read the global agent/sessions, so the card was blind
+// to the workspace agent's mode and switching from it mutated the wrong agent
+// and the global session manager.
+func TestCUJ_C9_MultiWorkspaceGroupChatModeCard(t *testing.T) {
+	const agentName = "cuj-c9-workspace-mode-agent"
+	RegisterAgent(agentName, func(opts map[string]any) (Agent, error) {
+		return newWSModeCardAgent(agentName, opts), nil
+	})
+
+	p := &userAwareCardJourneyPlatform{stubCardPlatform: stubCardPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "feishu"},
+	}}
+	// The global agent stays Default; the workspace agent is set to YOLO, so
+	// the two are distinguishable on the user-visible card.
+	global := newWSModeCardAgent(agentName, map[string]any{})
+	e := NewEngine("test", global, []Platform{p},
+		filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	e.onPlatformReady(p)
+
+	wsDir := normalizeWorkspacePath(t.TempDir())
+	channelID := "oc_cuj_c9_group"
+	e.workspaceBindings.Bind("project:test", workspaceChannelKey("feishu", channelID), "c9-group", wsDir)
+	sessionKey := "feishu:" + channelID + ":ou_user1"
+
+	if _, _, err := e.getOrCreateWorkspaceAgent(wsDir); err != nil {
+		t.Fatalf("getOrCreateWorkspaceAgent: %v", err)
+	}
+	ws := e.workspacePool.Get(wsDir)
+	ws.mu.Lock()
+	wsAgent, _ := ws.agent.(*wsModeCardAgent)
+	ws.mu.Unlock()
+	if wsAgent == nil {
+		t.Fatal("workspace agent missing")
+	}
+	wsAgent.SetMode("yolo")
+
+	send := func(id, content string) {
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{
+			SessionKey: sessionKey,
+			Platform:   "feishu",
+			MessageID:  id,
+			UserID:     "ou_user1",
+			UserName:   "user",
+			Content:    content,
+			ReplyCtx:   "ctx",
+		})
+		waitForPlatformSend(&p.stubPlatformEngine, 1, 3*time.Second)
+	}
+
+	// User action 1: the user types /mode. The card must show the workspace
+	// agent's YOLO as current, not the global agent's Default.
+	p.clearSent()
+	p.repliedCards = nil
+	e.ReceiveMessage(p, &Message{
+		SessionKey: sessionKey, Platform: "feishu", MessageID: "cuj-c9-1",
+		UserID: "ou_user1", UserName: "user", Content: "/mode", ReplyCtx: "ctx",
+	})
+	waitForCardReply(t, p, func(text string) bool {
+		return strings.Contains(text, "▶ **YOLO**")
+	})
+
+	// User action 2: the user clicks the card's Default option. The text
+	// acknowledgement must arrive and the workspace agent must change mode,
+	// while the global agent stays as it was.
+	if card := p.navigation("act:/mode default", sessionKey, "ou_user1"); card == nil {
+		t.Fatal("act:/mode card action returned no card")
+	}
+	if got := wsAgent.GetMode(); got != "default" {
+		t.Fatalf("workspace agent mode = %q, want default", got)
+	}
+	if got := global.GetMode(); got != "default" {
+		t.Fatalf("global agent mode = %q, want default", got)
+	}
+
+	// User action 3: the user switches back to YOLO via the card. The workspace
+	// agent follows while the global agent is untouched.
+	if card := p.navigation("act:/mode yolo", sessionKey, "ou_user1"); card == nil {
+		t.Fatal("act:/mode yolo returned no card")
+	}
+	if got := wsAgent.GetMode(); got != "yolo" {
+		t.Fatalf("workspace agent mode = %q, want yolo", got)
+	}
+	if got := global.GetMode(); got != "default" {
+		t.Fatalf("global agent mode = %q, want default", got)
+	}
+
+	// User action 4: the text path still acknowledges the mode change to the
+	// user (sanity check the existing text command is unaffected).
+	send("cuj-c9-4", "/mode default")
+	if got := wsAgent.GetMode(); got != "default" {
+		t.Fatalf("after text /mode default, workspace agent mode = %q, want default", got)
+	}
+}
+
+// waitForCardReply polls the platform's replied cards until one satisfies
+// match, failing the test if none arrives in time.
+func waitForCardReply(t *testing.T, p *userAwareCardJourneyPlatform, match func(string) bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		p.mu.Lock()
+		cards := append([]*Card(nil), p.repliedCards...)
+		p.mu.Unlock()
+		for _, c := range cards {
+			if c != nil && match(c.RenderText()) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for a matching card reply (got %d cards)", len(cards))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // ===========================================================================
 // SPRINT 2 · D organization (security & permissions)
 // ===========================================================================
@@ -2561,6 +2683,134 @@ func TestCUJ_F1_ProviderSwitchLinkedToAgent(t *testing.T) {
 // CUJ-F2 · /model switches model — same pattern as F1, agent-managed.
 func TestCUJ_F2_ModelSwitchLinkedToAgent(t *testing.T) {
 	t.Log("CUJ-F2: model switching is per-agent; covered by agent/*_test.go model tests")
+}
+
+// CUJ-F5 · Multi-workspace group chat: switching the provider/model in a bound
+// workspace must reach that workspace's conversation, and the /provider card
+// must describe the workspace agent (not the global one).
+//
+// Regression for the reported bug: in multi-workspace mode a group-chat
+// /provider switch updated state but the next conversation kept the old
+// provider — saveLocked dropped Session.ActiveProvider, and the /provider card
+// action/renderer read the global agent.
+func TestCUJ_F5_MultiWorkspaceGroupChatProviderSwitch(t *testing.T) {
+	const agentName = "cuj-f5-workspace-provider-agent"
+	RegisterAgent(agentName, func(opts map[string]any) (Agent, error) {
+		a := &cujProviderWorkDirAgent{
+			name: agentName,
+			stubProviderModelAgent: stubProviderModelAgent{
+				stubProviderAgent: stubProviderAgent{
+					providers: []ProviderConfig{
+						{Name: "openai", Model: "gpt-4.1-mini"},
+						{Name: "azure", Model: "gpt-4.1"},
+					},
+					active: "openai",
+				},
+			},
+		}
+		if wd, ok := opts["work_dir"].(string); ok {
+			a.workDir = wd
+		}
+		return a, nil
+	})
+
+	p := &userAwareCardJourneyPlatform{stubCardPlatform: stubCardPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "feishu"},
+	}}
+	global := &cujProviderWorkDirAgent{
+		name: agentName,
+		stubProviderModelAgent: stubProviderModelAgent{
+			stubProviderAgent: stubProviderAgent{
+				providers: []ProviderConfig{
+					{Name: "openai", Model: "gpt-4.1-mini"},
+					{Name: "azure", Model: "gpt-4.1"},
+				},
+				active: "openai",
+			},
+		},
+	}
+	e := NewEngine("test", global, []Platform{p},
+		filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetProjectStateStore(NewProjectStateStore(
+		filepath.Join(t.TempDir(), "projects", "test.state.json")))
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	e.onPlatformReady(p)
+
+	wsDir := normalizeWorkspacePath(t.TempDir())
+	channelID := "oc_cuj_f5_group"
+	e.workspaceBindings.Bind("project:test", workspaceChannelKey("feishu", channelID), "f5-group", wsDir)
+	sessionKey := "feishu:" + channelID + ":ou_user1"
+
+	send := func(content string) {
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{
+			SessionKey: sessionKey,
+			Platform:   "feishu",
+			MessageID:  fmt.Sprintf("cuj-f5-%d", time.Now().UnixNano()),
+			UserID:     "ou_user1",
+			UserName:   "user",
+			Content:    content,
+			ReplyCtx:   "ctx",
+		})
+		waitForPlatformSend(&p.stubPlatformEngine, 1, 3*time.Second)
+	}
+
+	// User action 1: the /provider card must show the workspace agent's provider.
+	card := p.navigation("nav:/provider", sessionKey, "ou_user1")
+	if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "openai")) {
+		t.Fatalf("/provider card did not describe the workspace agent: %v", card)
+	}
+
+	// User action 2: click the azure option on that card.
+	p.navigation("act:/provider azure", sessionKey, "ou_user1")
+
+	// User action 3: a text switch then a conversation turn.
+	send("/provider switch azure")
+	send("hello")
+	if len(p.getSent()) == 0 {
+		t.Fatal("expected a reply for the conversation turn")
+	}
+
+	ws := e.workspacePool.Get(wsDir)
+	if ws == nil {
+		t.Fatal("workspace agent was never created")
+	}
+	ws.mu.Lock()
+	wsAgent, _ := ws.agent.(*cujProviderWorkDirAgent)
+	ws.mu.Unlock()
+	if wsAgent == nil {
+		t.Fatal("workspace agent missing")
+	}
+	if got := wsAgent.GetActiveProvider(); got == nil || got.Name != "azure" {
+		t.Fatalf("workspace agent provider = %v, want azure", got)
+	}
+	if got := global.GetActiveProvider(); got != nil && got.Name == "azure" {
+		t.Fatalf("global agent provider = %v; the card action leaked out of the workspace", got)
+	}
+}
+
+// cujProviderWorkDirAgent is a provider+model-capable workspace agent that also
+// reports its work dir, so the multi-workspace engine can key overrides by it.
+type cujProviderWorkDirAgent struct {
+	stubProviderModelAgent
+	name    string
+	workDir string
+}
+
+func (a *cujProviderWorkDirAgent) Name() string {
+	if a.name != "" {
+		return a.name
+	}
+	return a.stubProviderModelAgent.Name()
+}
+
+func (a *cujProviderWorkDirAgent) GetWorkDir() string { return a.workDir }
+
+// StartSession returns a session that emits a result, so a conversation turn
+// produces a user-visible reply (the base stub's session never emits).
+func (a *cujProviderWorkDirAgent) StartSession(_ context.Context, _ string) (AgentSession, error) {
+	return newResultAgentSession("ok"), nil
 }
 
 // CUJ-F3 · /lang switches i18n locale; next reply uses new language.

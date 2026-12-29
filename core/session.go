@@ -757,6 +757,10 @@ type sessionSnapshot struct {
 	// key; lane 1 (the original conversation) is implicit and only written
 	// once the user actually rotates the conversation.
 	BackgroundLanes map[string]*ChatLanes `json:"background_lanes,omitempty"`
+	// PickerScope is the generation token embedded in /list and /search card
+	// buttons. Persisting it keeps a card usable after the manager is rebuilt
+	// from the same store file; /dir rotates it.
+	PickerScope string `json:"picker_scope,omitempty"`
 }
 
 // SessionManager supports multiple named sessions per user with active-session tracking.
@@ -771,7 +775,7 @@ type SessionManager struct {
 	userMeta      map[string]*UserMeta // sessionKey → display info
 	counter       int64
 	storePath     string // empty = no persistence
-	pickerScope   string // runtime-only picker generation; never persisted
+	pickerScope   string // picker generation for /list and /search cards; persisted so cards survive store recreation, rotated on /dir
 	closed        bool   // set by Close; later writes are ignored (guarded by mu)
 
 	// Tombstones reject activation from a session list or agent event obtained
@@ -1591,6 +1595,7 @@ func (sm *SessionManager) saveLocked() {
 			HistoryBootstrapPending:       s.HistoryBootstrapPending,
 			LastAgentPrompt:               s.LastAgentPrompt,
 			LastAgentPromptHadAttachments: s.LastAgentPromptHadAttachments,
+			ActiveProvider:                s.ActiveProvider,
 			History:                       append([]HistoryEntry(nil), s.History...),
 			CreatedAt:                     s.CreatedAt,
 			UpdatedAt:                     s.UpdatedAt,
@@ -1631,6 +1636,7 @@ func (sm *SessionManager) saveLocked() {
 		LegacyData:      sm.legacyData,
 		Version:         snapshotVersion,
 		BackgroundLanes: cloneChatLanesMap(sm.chatLanes),
+		PickerScope:     sm.pickerScope,
 		// Every session written here carries its name source.
 		NameSourceTracked: true,
 	}
@@ -1677,6 +1683,7 @@ func (sm *SessionManager) load() {
 	sm.sessionNames = snap.SessionNames
 	sm.userMeta = snap.UserMeta
 	sm.counter = snap.Counter
+	sm.pickerScope = snap.PickerScope
 	if snap.Version >= legacyDataVersion {
 		sm.legacyData = snap.LegacyData
 	} else {

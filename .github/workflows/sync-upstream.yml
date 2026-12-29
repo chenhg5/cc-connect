@@ -1,0 +1,68 @@
+name: Sync Upstream
+
+# Keep this fork's main branch in sync with chenhg5/cc-connect main — the
+# same thing the "Sync fork" button on GitHub does, but on a schedule so it
+# no longer needs a manual click. If upstream conflicts with fork-only
+# commits, the job fails without force-pushing so a human can resolve it.
+
+on:
+  schedule:
+    # Every day at 03:17 UTC (11:17 Asia/Shanghai).
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Only the fork syncs from its parent; a copy upstream is a no-op.
+    if: github.repository == 'dengchenlong/cc-connect'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge upstream main into fork main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/chenhg5/cc-connect.git
+          git fetch --no-tags upstream main
+          git checkout -B main origin/main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Fork main already contains upstream/main; nothing to do."
+            exit 0
+          fi
+          if git merge --no-edit upstream/main; then
+            git push origin main
+          else
+            echo "::error::Merging upstream/main into fork main conflicts; resolve it locally with 'git merge upstream/main' and push."
+            exit 1
+          fi
+
+      - name: Mirror main to Gitee
+        # Gitee (deng_chenlong/cc-connect) is the fallback download mirror for
+        # the updater. Its main used to go stale because nothing pushed to it,
+        # which in turn made Gitee releases land on an old commit. Push main
+        # here so the mirror follows the fork; best-effort, never fails sync.
+        continue-on-error: true
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_TOKEN secret not configured; skipping Gitee mirror."
+            exit 0
+          fi
+          git push "https://deng_chenlong:${GITEE_TOKEN}@gitee.com/deng_chenlong/cc-connect.git" \
+            HEAD:refs/heads/main || echo "::warning::Gitee main mirror push failed."

@@ -282,6 +282,42 @@ func TestRenderCronCard_HasHint(t *testing.T) {
 	}
 }
 
+func TestRenderCronCard_CrossSessionFallback(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(&CronJob{
+		ID: "other1", Project: "test", SessionKey: "test:otherchat",
+		CronExpr: "0 6 * * *", Description: "other chat task", Enabled: true,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	e := NewEngine("test", &stubAgent{}, nil, "", LangEnglish)
+	e.cronScheduler = NewCronScheduler(store)
+
+	// Current chat has no direct jobs: the card falls back to all project jobs
+	// and labels the session each job is bound to.
+	text := e.renderCronCard("test:ch1", "").RenderText()
+	for _, want := range []string{"other chat task", "Bound to: `test:otherchat`", "showing all tasks in this project"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("cross-session card missing %q:\n%s", want, text)
+		}
+	}
+
+	// A chat with its own job keeps the scoped view without cross-session labels.
+	own := e.renderCronCard("test:otherchat", "").RenderText()
+	if strings.Contains(own, "Bound to:") || strings.Contains(own, "showing all tasks") {
+		t.Errorf("direct-session card should not show cross-session note:\n%s", own)
+	}
+	if !strings.Contains(own, "other chat task") {
+		t.Errorf("direct-session card missing job:\n%s", own)
+	}
+}
+
 func TestExecuteCardAction_CronActions(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewCronStore(dir)

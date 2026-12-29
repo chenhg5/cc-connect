@@ -15636,7 +15636,7 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderModeCard())
+		e.replyWithCard(p, msg.ReplyCtx, e.renderModeCard(agent))
 		return
 	}
 
@@ -16570,19 +16570,21 @@ func (e *Engine) switchProviderOnAgent(agent Agent, sessions *SessionManager, na
 	return true
 }
 
-func (e *Engine) switchProviderCardAction(provName string) bool {
-	switcher, ok := e.agent.(ProviderSwitcher)
+func (e *Engine) switchProviderCardAction(agent Agent, sessions *SessionManager, provName string) bool {
+	switcher, ok := agent.(ProviderSwitcher)
 	if !ok {
 		return false
 	}
-	e.modelMu.Lock()
-	defer e.modelMu.Unlock()
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
 
 	if !switcher.SetActiveProvider(provName) {
 		return false
 	}
 	if provName != "" {
-		if msw, ok := e.agent.(ModelSwitcher); ok {
+		if msw, ok := agent.(ModelSwitcher); ok {
 			if active := switcher.GetActiveProvider(); active != nil {
 				msw.SetModel(active.Model)
 			} else {
@@ -16590,9 +16592,13 @@ func (e *Engine) switchProviderCardAction(provName string) bool {
 			}
 		}
 	}
-	e.runtimeConfigGen.Add(1)
-	e.markBusySessionsRestartAfterTurnLocked()
-	if e.providerSaveFunc != nil {
+	if e.isPrimaryAgent(agent) {
+		e.runtimeConfigGen.Add(1)
+		e.markBusySessionsRestartAfterTurnLocked()
+	}
+	// Only persist to global config when operating on the global agent; in
+	// workspace mode the provider state lives on the per-workspace agent.
+	if sessions == e.sessions && e.providerSaveFunc != nil {
 		if err := e.providerSaveFunc(provName); err != nil {
 			slog.Error("failed to save provider", "error", err)
 		}
@@ -16778,7 +16784,7 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 
 	if len(args) == 0 {
 		if supportsCards(p) {
-			e.replyWithCard(p, msg.ReplyCtx, e.renderProviderCard())
+			e.replyWithCard(p, msg.ReplyCtx, e.renderProviderCard(agent))
 			return
 		}
 
@@ -18411,7 +18417,8 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 		agent, sessions := e.sessionContextForKey(sessionKey)
 		return e.renderReasoningCardFor(agent, sessions, sessionKey)
 	case "/mode":
-		return e.renderModeCard()
+		agent, _ := e.sessionContextForKey(sessionKey)
+		return e.renderModeCard(agent)
 	case "/lang":
 		return e.renderLangCard()
 	case "/status":
@@ -18437,7 +18444,8 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	case "/history":
 		return e.renderHistoryCard(sessionKey)
 	case "/provider":
-		return e.renderProviderCard()
+		agent, _ := e.sessionContextForKey(sessionKey)
+		return e.renderProviderCard(agent)
 	case "/provider/add", "/provider/add-other", "/provider/add-cancel":
 		return e.renderProviderAddCard(sessionKey)
 	case "/cron":
@@ -18673,7 +18681,8 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if args == "" {
 			return
 		}
-		switcher, ok := e.agent.(ModeSwitcher)
+		agent, sessions := e.sessionContextForKey(sessionKey)
+		switcher, ok := agent.(ModeSwitcher)
 		if !ok {
 			return
 		}
@@ -18685,10 +18694,10 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		}
 		e.cleanupInteractiveState(interactiveKey)
 		// Mode change requires a new session to take effect
-		s := e.sessions.GetOrCreateActive(sessionKey)
+		s := sessions.GetOrCreateActive(sessionKey)
 		s.SetAgentSessionID("", "")
 		s.ClearHistory()
-		e.sessions.Save()
+		sessions.Save()
 
 	case "/lang":
 		if args == "" {
@@ -18722,12 +18731,18 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if provName == "clear" {
 			provName = ""
 		}
-		if e.switchProviderCardAction(provName) {
+		agent, sessions := e.sessionContextForKey(sessionKey)
+		if e.switchProviderCardAction(agent, sessions, provName) {
 			e.cleanupInteractiveState(interactiveKey)
-			s := e.sessions.GetOrCreateActive(sessionKey)
+			s := sessions.GetOrCreateActive(sessionKey)
 			s.SetAgentSessionID("", "")
 			s.ClearHistory()
-			e.sessions.Save()
+			// Record the choice on the session so a rebuild (idle reaper or
+			// process restart) restores it via restoreActiveProviderFromSession,
+			// matching the text /provider path. Clearing writes "" so a stale
+			// provider cannot be re-applied on the next start.
+			s.SetActiveProvider(provName)
+			sessions.Save()
 		}
 
 	case "/provider/add":
@@ -19538,8 +19553,11 @@ func (e *Engine) renderReasoningCardFor(agent Agent, sessions *SessionManager, s
 	return cb.Build()
 }
 
-func (e *Engine) renderModeCard() *Card {
-	switcher, ok := e.agent.(ModeSwitcher)
+func (e *Engine) renderModeCard(agent Agent) *Card {
+	if agent == nil {
+		agent = e.agent
+	}
+	switcher, ok := agent.(ModeSwitcher)
 	if !ok {
 		return e.simpleCard(e.i18n.T(MsgCardTitleMode), "violet", e.i18n.T(MsgModeNotSupported))
 	}
@@ -19854,8 +19872,11 @@ func (e *Engine) renderHistoryCard(sessionKey string) *Card {
 		Build()
 }
 
-func (e *Engine) renderProviderCard() *Card {
-	providers, current, ok := e.providerSnapshot(e.agent)
+func (e *Engine) renderProviderCard(agent Agent) *Card {
+	if agent == nil {
+		agent = e.agent
+	}
+	providers, current, ok := e.providerSnapshot(agent)
 	if !ok {
 		return e.simpleCard(e.i18n.T(MsgCardTitleProvider), "indigo", e.i18n.T(MsgProviderNotSupported))
 	}
@@ -20048,6 +20069,16 @@ func (e *Engine) renderCronCard(sessionKey string, userID string) *Card {
 	}
 
 	jobs := e.cronScheduler.Store().ListBySessionKey(sessionKey)
+	// /cron 的卡片原本只显示绑定在“当前精确会话键”的任务。绑定在别的群、
+	// 或绑定在手机端 open_id / 另一个用户的会话键下的任务，在这里会像
+	// 不存在一样（空卡片）。现在先取当前会话的任务；一条都没有时，退回
+	// 展示本项目的全部任务，并在每条任务上标注它实际绑定的会话，避免
+	// “明明在跑、却在 /cron 里看不到”。
+	crossSession := false
+	if len(jobs) == 0 {
+		jobs = e.cronScheduler.Store().ListByProject(e.name)
+		crossSession = len(jobs) > 0
+	}
 	if len(jobs) == 0 {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCron), "orange", e.i18n.T(MsgCronEmpty))
 	}
@@ -20057,6 +20088,9 @@ func (e *Engine) renderCronCard(sessionKey string, userID string) *Card {
 
 	cb := NewCard().Title(e.i18n.T(MsgCardTitleCron), "orange")
 	cb.Markdown(fmt.Sprintf(e.i18n.T(MsgCronListTitle), len(jobs)))
+	if crossSession {
+		cb.Note(e.i18n.T(MsgCronCrossSessionNote))
+	}
 
 	for _, j := range jobs {
 		status := "✅"
@@ -20082,6 +20116,9 @@ func (e *Engine) renderCronCard(sessionKey string, userID string) *Card {
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("%s %s\n", status, desc))
 		sb.WriteString(e.i18n.Tf(MsgCronIDLabel, j.ID))
+		if crossSession {
+			sb.WriteString(e.i18n.Tf(MsgCronBoundSession, j.SessionKey))
+		}
 		sb.WriteString(e.i18n.Tf(MsgCronScheduleLabel, human, j.CronExpr))
 		nextRun := e.cronScheduler.NextRun(j.ID).In(loc)
 		if !nextRun.IsZero() {
@@ -20306,9 +20343,8 @@ func (e *Engine) renderUpgradeCard() *Card {
 		err     error
 	}
 	ch := make(chan result, 1)
-	useGitee := e.i18n.IsZhLike()
 	go func() {
-		r, err := CheckForUpdate(cur, useGitee)
+		r, err := CheckForUpdate(cur)
 		ch <- result{r, err}
 	}()
 
@@ -21822,8 +21858,7 @@ func (e *Engine) cmdUpgrade(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	useGitee := e.i18n.IsZhLike()
-	release, err := CheckForUpdate(cur, useGitee)
+	release, err := CheckForUpdate(cur)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
@@ -21848,8 +21883,7 @@ func (e *Engine) cmdUpgradeConfirm(p Platform, msg *Message) {
 		return
 	}
 
-	useGitee := e.i18n.IsZhLike()
-	release, err := CheckForUpdate(cur, useGitee)
+	release, err := CheckForUpdate(cur)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
@@ -21861,7 +21895,7 @@ func (e *Engine) cmdUpgradeConfirm(p Platform, msg *Message) {
 
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUpgradeDownloading), release.TagName))
 
-	if err := SelfUpdate(release.TagName, useGitee); err != nil {
+	if err := SelfUpdate(release.TagName); err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
 	}

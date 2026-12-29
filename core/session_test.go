@@ -1561,3 +1561,20 @@ func TestSessionManager_CloseBlocksLateSaves(t *testing.T) {
 		t.Fatalf("store directory recreated after Close: err=%v", err)
 	}
 }
+
+// TestSessionManager_PersistsActiveProvider is a regression test for the
+// snapshot copy in saveLocked dropping ActiveProvider: a /provider switch
+// survived in memory but was silently lost on save, so a restart (or any
+// SessionManager reload) reverted the conversation to the agent default.
+func TestSessionManager_PersistsActiveProvider(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	sm := NewSessionManager(path)
+	s := sm.GetOrCreateActive("feishu:chat:user")
+	s.SetActiveProvider("azure")
+	sm.Save()
+
+	reloaded := NewSessionManager(path)
+	if got := reloaded.GetOrCreateActive("feishu:chat:user").GetActiveProvider(); got != "azure" {
+		t.Fatalf("reloaded active provider = %q, want azure", got)
+	}
+}

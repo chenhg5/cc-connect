@@ -367,6 +367,8 @@ const (
 	MsgCronBtnMute            MsgKey = "cron_btn_mute"
 	MsgCronBtnUnmute          MsgKey = "cron_btn_unmute"
 	MsgCronBtnDelete          MsgKey = "cron_btn_delete"
+	MsgCronCrossSessionNote   MsgKey = "cron_cross_session_note"
+	MsgCronBoundSession       MsgKey = "cron_bound_session"
 
 	// Per-session model scope (model_scope = "session").
 	MsgModelSessionChanged          MsgKey = "model_session_changed"
@@ -2622,6 +2624,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "刪除",
 		LangJapanese:           "削除",
 		LangSpanish:            "Eliminar",
+	},
+	MsgCronCrossSessionNote: {
+		LangEnglish:            "No tasks are bound to this chat; showing all tasks in this project (across chats/users). The buttons act on the task itself, regardless of which chat they are pressed in.",
+		LangChinese:            "当前会话没有直属任务，以下是本项目的全部任务（跨群/跨用户）。卡片上的启停按钮作用于任务本身，与在哪个群点的无关。",
+		LangTraditionalChinese: "目前會話沒有直屬任務，以下是本專案的全部任務（跨群/跨使用者）。卡片上的啟停按鈕作用於任務本身，與在哪個群點選無關。",
+		LangJapanese:           "このセッションに直接紐づくタスクはありません。プロジェクト内の全タスク（他グループ/他ユーザー含む）を表示しています。ボタンはタスク自体に作用します。",
+		LangSpanish:            "No hay tareas vinculadas a este chat; se muestran todas las del proyecto (otros chats/usuarios). Los botones actúan sobre la tarea en sí.",
+	},
+	MsgCronBoundSession: {
+		LangEnglish:            "Bound to: `%s`\n",
+		LangChinese:            "绑定会话：`%s`\n",
+		LangTraditionalChinese: "綁定會話：`%s`\n",
+		LangJapanese:           "紐づくセッション: `%s`\n",
+		LangSpanish:            "Vinculada a: `%s`\n",
 	},
 	MsgCronNextShort: {
 		LangEnglish:            "Next",

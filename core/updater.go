@@ -19,11 +19,21 @@ import (
 	"time"
 )
 
+// updateRepository is the GitHub repository that publishes cc-connect
+// releases. This fork ships its own builds, so the updater must point here:
+// upstream releases do not contain fork-only fixes, and upstream's Gitee
+// mirror lagged behind GitHub (it served an older release to zh users).
+const updateRepository = "dengchenlong/cc-connect"
+
+// giteeRepository is the Gitee mirror of this fork. It is used as a download
+// fallback only: version checks always go to GitHub so a lagging mirror can
+// never make the updater pick an older release.
+const giteeRepository = "deng_chenlong/cc-connect"
+
 const (
-	githubReleasesAPI = "https://api.github.com/repos/chenhg5/cc-connect/releases"
-	giteeReleasesAPI  = "https://gitee.com/api/v5/repos/cg33/cc-connect/releases"
-	githubDownload    = "https://github.com/chenhg5/cc-connect/releases/download"
-	giteeDownload     = "https://gitee.com/cg33/cc-connect/releases/download"
+	githubReleasesAPI = "https://api.github.com/repos/" + updateRepository + "/releases"
+	githubDownload    = "https://github.com/" + updateRepository + "/releases/download"
+	giteeDownload     = "https://gitee.com/" + giteeRepository + "/releases/download"
 )
 
 type ReleaseInfo struct {
@@ -34,10 +44,9 @@ type ReleaseInfo struct {
 	CreatedAt  string `json:"created_at"`
 }
 
-// CheckForUpdate queries GitHub/Gitee for newer releases.
-// If preferGitee is true, tries Gitee first (faster in China); otherwise GitHub first.
-func CheckForUpdate(currentVersion string, preferGitee bool) (*ReleaseInfo, error) {
-	releases, err := fetchReleases(preferGitee)
+// CheckForUpdate queries GitHub for newer releases published by this fork.
+func CheckForUpdate(currentVersion string) (*ReleaseInfo, error) {
+	releases, err := fetchReleases()
 	if err != nil {
 		return nil, err
 	}
@@ -70,28 +79,10 @@ func CheckForUpdate(currentVersion string, preferGitee bool) (*ReleaseInfo, erro
 	return best, nil
 }
 
-func fetchReleases(preferGitee bool) ([]ReleaseInfo, error) {
-	type source struct {
-		name string
-		url  string
-	}
-	sources := []source{
-		{"github", githubReleasesAPI + "?per_page=20"},
-		{"gitee", giteeReleasesAPI + "?per_page=20&direction=desc&sort=created"},
-	}
-	if preferGitee {
-		sources[0], sources[1] = sources[1], sources[0]
-	}
-
-	releases, err := fetchReleasesFrom(sources[0].url)
-	if err == nil && len(releases) > 0 {
-		return releases, nil
-	}
-	slog.Debug("updater: primary source failed, trying fallback", "primary", sources[0].name, "error", err)
-
-	releases, err = fetchReleasesFrom(sources[1].url)
+func fetchReleases() ([]ReleaseInfo, error) {
+	releases, err := fetchReleasesFrom(githubReleasesAPI + "?per_page=20")
 	if err != nil {
-		return nil, fmt.Errorf("check updates failed (both sources): %w", err)
+		return nil, fmt.Errorf("check updates failed: %w", err)
 	}
 	return releases, nil
 }
@@ -123,8 +114,7 @@ func fetchReleasesFrom(apiURL string) ([]ReleaseInfo, error) {
 }
 
 // SelfUpdate downloads and installs the given release version.
-// If preferGitee is true, tries Gitee download first.
-func SelfUpdate(tag string, preferGitee bool) error {
+func SelfUpdate(tag string) error {
 	goos := runtime.GOOS
 	goarch := runtime.GOARCH
 
@@ -134,25 +124,23 @@ func SelfUpdate(tag string, preferGitee bool) error {
 	}
 	filename := fmt.Sprintf("cc-connect-%s-%s-%s%s", tag, goos, goarch, ext)
 
-	giteeURL := fmt.Sprintf("%s/%s/%s", giteeDownload, tag, filename)
-	githubURL := fmt.Sprintf("%s/%s/%s", githubDownload, tag, filename)
-	urls := []string{githubURL, giteeURL}
-	if preferGitee {
-		urls = []string{giteeURL, githubURL}
+	urls := []string{
+		fmt.Sprintf("%s/%s/%s", githubDownload, tag, filename),
+		fmt.Sprintf("%s/%s/%s", giteeDownload, tag, filename),
 	}
 
 	var data []byte
 	var lastErr error
-	for _, u := range urls {
-		slog.Info("updater: downloading", "url", u)
-		data, lastErr = downloadFile(u)
+	for _, url := range urls {
+		slog.Info("updater: downloading", "url", url)
+		data, lastErr = downloadFile(url)
 		if lastErr == nil {
 			break
 		}
 		slog.Debug("updater: download failed, trying next", "error", lastErr)
 	}
-	if lastErr != nil && data == nil {
-		return fmt.Errorf("download failed from all sources: %w", lastErr)
+	if lastErr != nil {
+		return fmt.Errorf("download failed: %w", lastErr)
 	}
 
 	var binary []byte
@@ -247,10 +235,7 @@ func replaceBinary(newBinary []byte) error {
 	if err != nil {
 		return fmt.Errorf("get executable path: %w", err)
 	}
-	execPath, err = filepath.EvalSymlinks(execPath)
-	if err != nil {
-		return fmt.Errorf("resolve symlinks: %w", err)
-	}
+	execPath = resolveExecutablePath(execPath)
 
 	dir := filepath.Dir(execPath)
 	tmpFile, err := os.CreateTemp(dir, "cc-connect-update-*")
@@ -299,6 +284,23 @@ func replaceBinary(newBinary []byte) error {
 
 var semverRe = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$`)
 
+// gitDescribeRe matches the "-<N>-g<hash>[-dirty]" suffix that
+// `git describe --tags --always --dirty` appends when the build is ahead of
+// the nearest tag. Local builds inject this into CurrentVersion, and it must
+// not be treated as part of the semver pre-release: lexicographically
+// "beta.5-3-g..." compares greater than "beta.5", so /upgrade rejected the
+// tag as older and reported the build as up to date even when a newer
+// release existed.
+var gitDescribeRe = regexp.MustCompile(`-\d+-g[0-9a-fA-F]+(-dirty)?$`)
+
+// stripGitDescribe removes a git-describe suffix (and a trailing -dirty
+// marker) so the remaining string is a plain semver tag.
+func stripGitDescribe(v string) string {
+	v = strings.TrimSpace(v)
+	v = gitDescribeRe.ReplaceAllString(v, "")
+	return strings.TrimSuffix(v, "-dirty")
+}
+
 type semver struct {
 	major, minor, patch int
 	pre                 string
@@ -306,7 +308,7 @@ type semver struct {
 }
 
 func parseSemver(v string) semver {
-	m := semverRe.FindStringSubmatch(strings.TrimSpace(v))
+	m := semverRe.FindStringSubmatch(stripGitDescribe(v))
 	if m == nil {
 		return semver{}
 	}
@@ -363,4 +365,18 @@ func semverCompare(a, b string) int {
 		}
 	}
 	return 0
+}
+
+// resolveExecutablePath resolves symlinks in path so the update replaces the
+// real binary rather than a link pointing at it. If resolution fails, path is
+// returned unchanged: on Windows a junction in an ancestor (e.g. an npm prefix
+// linked to another drive) makes filepath.EvalSymlinks fail with "The system
+// cannot find the path specified" even though the path itself is usable.
+func resolveExecutablePath(path string) string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		slog.Warn("updater: resolve symlinks failed, using executable path as-is", "path", path, "error", err)
+		return path
+	}
+	return resolved
 }

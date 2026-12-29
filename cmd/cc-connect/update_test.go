@@ -34,6 +34,14 @@ func TestIsNewer(t *testing.T) {
 		// Dev builds always upgradeable
 		{"v1.0.0", "dev", true},
 
+		// git-describe suffix on source builds: v1.5.7-beta.5-3-gHASH-dirty
+		// is at the same tag (not older), and a newer tag is still newer.
+		{"v1.5.7-beta.5", "v1.5.7-beta.5-3-g165fa630-dirty", false},
+		{"v1.5.7-beta.6", "v1.5.7-beta.5-3-g165fa630-dirty", true},
+		{"v1.5.7-beta.5-3-g165fa630-dirty", "v1.5.7-beta.5", false},
+		{"v1.5.7-beta.5-dirty", "v1.5.7-beta.5", false},
+		{"v1.5.7-beta.5", "v1.5.7-beta.5-dirty", false},
+
 		// Empty
 		{"", "v1.0.0", false},
 		{"v1.0.0", "", false},
@@ -172,5 +180,38 @@ func TestSyncNpmPackageVersion_UpdatesWhenDifferent(t *testing.T) {
 	}
 	if pkg["version"] != "1.0.0" {
 		t.Errorf("version = %v, want 1.0.0 (updated)", pkg["version"])
+	}
+}
+
+func TestPickStableRelease(t *testing.T) {
+	releases := []githubRelease{
+		{TagName: "v2.0.0-beta.1", Prerelease: true},
+		{TagName: "v1.9.0", Prerelease: false},
+		{TagName: "v1.8.0", Prerelease: false},
+	}
+	got := pickStableRelease(releases)
+	if got == nil || got.TagName != "v1.9.0" {
+		t.Fatalf("pickStableRelease = %+v, want v1.9.0", got)
+	}
+
+	// A repo whose releases are all pre-releases has no stable release.
+	if got := pickStableRelease([]githubRelease{{TagName: "v2.0.0-beta.1", Prerelease: true}}); got != nil {
+		t.Errorf("pickStableRelease = %+v, want nil", got)
+	}
+	if got := pickStableRelease(nil); got != nil {
+		t.Errorf("pickStableRelease(nil) = %+v, want nil", got)
+	}
+}
+
+func TestReleaseDownloadURLsGitHubThenGitee(t *testing.T) {
+	urls := releaseDownloadURLs("v1.0.0", "cc-connect-v1.0.0-windows-amd64.zip")
+	if len(urls) != 2 {
+		t.Fatalf("got %d urls, want 2: %v", len(urls), urls)
+	}
+	if urls[0] != "https://github.com/dengchenlong/cc-connect/releases/download/v1.0.0/cc-connect-v1.0.0-windows-amd64.zip" {
+		t.Errorf("primary URL = %q", urls[0])
+	}
+	if urls[1] != "https://gitee.com/deng_chenlong/cc-connect/releases/download/v1.0.0/cc-connect-v1.0.0-windows-amd64.zip" {
+		t.Errorf("fallback URL = %q", urls[1])
 	}
 }

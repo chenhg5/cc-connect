@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v1.5.7-beta.2)'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build web assets
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build binaries
+        run: |
+          set -euo pipefail
+          VERSION="${{ github.event.inputs.tag || github.ref_name }}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}"
+
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            [ "$GOOS" = "windows" ] && EXT=".exe"
+            OUT="dist/cc-connect-${VERSION}-${GOOS}-${GOARCH}${EXT}"
+            echo "Building ${OUT}"
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 \
+              go build -tags 'goolm' -ldflags "$LDFLAGS" -o "$OUT" ./cmd/cc-connect
+          done
+
+          cd dist
+          for f in cc-connect-*; do
+            case "$f" in
+              *.tar.gz|*.zip) continue ;;
+              *.exe) zip -q "${f%.exe}.zip" "$f" ;;
+              *) tar czf "${f}.tar.gz" "$f" ;;
+            esac
+          done
+          sha256sum cc-connect-* > checksums.txt
+          ls -la
+
+      - name: Smoke test the built binary
+        run: |
+          set -euo pipefail
+          VERSION="${{ github.event.inputs.tag || github.ref_name }}"
+          ./dist/cc-connect-${VERSION}-linux-amd64 --version
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          PRE=""
+          case "$TAG" in *-*) PRE="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $PRE
+
+      - name: Mirror release to Gitee
+        # Best-effort mirror of the GitHub release to Gitee (deng_chenlong/cc-connect).
+        # Order matters: push the tag FIRST so Gitee's tag lands on the same commit
+        # as GitHub's (creating the release with target_commitish=main used to put
+        # the tag on whatever stale commit Gitee's main pointed at). Uploads from
+        # GitHub-hosted runners sometimes stall, so each file is retried and
+        # failures are reported; a slow Gitee never fails the release.
+        continue-on-error: true
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_TOKEN secret not configured; skipping Gitee mirror."
+            exit 0
+          fi
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          REPO="deng_chenlong/cc-connect"
+          API="https://gitee.com/api/v5/repos/$REPO/releases"
+          PRE_FLAG=true
+          case "$TAG" in *-*) ;; *) PRE_FLAG=false ;; esac
+
+          # 1. Push the tag itself, then use its commit as the release target.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          TAG_SHA=$(git rev-parse HEAD)
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git push --force "https://deng_chenlong:${GITEE_TOKEN}@gitee.com/$REPO.git" \
+              "refs/tags/$TAG:refs/tags/$TAG" \
+              || echo "::warning::Gitee tag push failed; continuing with the release."
+          else
+            git push --force "https://deng_chenlong:${GITEE_TOKEN}@gitee.com/$REPO.git" \
+              "HEAD:refs/tags/$TAG" \
+              || echo "::warning::Gitee tag push failed; continuing with the release."
+          fi
+
+          # 2. Reuse an existing release for this tag, or create one at TAG_SHA.
+          RELEASE_ID=$(curl -s --max-time 60 "$API/tags/$TAG" | jq -r '.id // empty')
+          if [ -z "$RELEASE_ID" ]; then
+            BODY="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+            RELEASE_ID=$(curl -s --max-time 60 -X POST "$API" \
+              -d "access_token=$GITEE_TOKEN" \
+              -d "tag_name=$TAG" \
+              -d "name=$TAG" \
+              -d "body=$BODY" \
+              -d "prerelease=$PRE_FLAG" \
+              -d "target_commitish=$TAG_SHA" | jq -r '.id // empty')
+          fi
+          if [ -z "$RELEASE_ID" ]; then
+            echo "::warning::Gitee release create failed; skipping Gitee mirror."
+            exit 0
+          fi
+
+          EXISTING=$(curl -s --max-time 60 "$API/tags/$TAG" | jq -r '.assets[].name')
+          # Mirror only the archives and checksums: Gitee stalls on uploads of
+          # the bare, extensionless binaries (and the updater downloads the
+          # archives anyway).
+          for f in dist/cc-connect-*.zip dist/cc-connect-*.tar.gz dist/checksums.txt; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            if printf '%s\n' "$EXISTING" | grep -qx "$name"; then
+              echo "Gitee asset already present: $name"
+              continue
+            fi
+            echo "Uploading $name to Gitee..."
+            uploaded=""
+            for attempt in 1 2; do
+              resp=$(curl -s --max-time 180 -X POST "$API/$RELEASE_ID/attach_files" \
+                -F "access_token=$GITEE_TOKEN" \
+                -F "file=@$f" || true)
+              if printf '%s' "$resp" | jq -e '.name' > /dev/null 2>&1; then
+                uploaded=1
+                break
+              fi
+              echo "::warning::Gitee upload attempt $attempt failed for $name"
+            done
+            if [ -z "$uploaded" ]; then
+              echo "::warning::Gitee upload failed for $name after retries: $(printf '%s' "$resp" | head -c 200)"
+            fi
+          done
+          echo "Gitee mirror for $TAG finished (id=$RELEASE_ID, target=$TAG_SHA)"

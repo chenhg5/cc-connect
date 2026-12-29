@@ -13,8 +13,7 @@ const PACKAGE = require("./package.json");
 const VERSION = `v${PACKAGE.version}`;
 const NAME = "cc-connect";
 
-const GITHUB_REPO = "chenhg5/cc-connect";
-const GITEE_REPO = "cg33/cc-connect";
+const GITHUB_REPO = "dengchenlong/cc-connect";
 
 const PLATFORM_MAP = {
   darwin: "darwin",
@@ -44,7 +43,6 @@ function getPlatformInfo() {
 function getDownloadURLs(filename) {
   return [
     `https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/${filename}`,
-    `https://gitee.com/${GITEE_REPO}/releases/download/${VERSION}/${filename}`,
   ];
 }
 
