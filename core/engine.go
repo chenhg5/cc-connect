@@ -20239,7 +20239,7 @@ func (e *Engine) renderAliasCard() *Card {
 	sb.WriteString(fmt.Sprintf(e.i18n.T(MsgAliasListHeader), len(e.aliases)))
 	sb.WriteString("\n")
 	for _, n := range names {
-		sb.WriteString(fmt.Sprintf("`%s` → `%s`\n", n, e.aliases[n].command))
+		fmt.Fprintf(&sb, "`%s` → `%s`\n", n, e.aliases[n].command)
 	}
 
 	return NewCard().Title(e.i18n.T(MsgCardTitleAlias), "purple").
@@ -21954,7 +21954,7 @@ func (e *Engine) cmdAliasList(p Platform, msg *Message) {
 	sort.Strings(names)
 
 	for _, n := range names {
-		sb.WriteString(fmt.Sprintf("  %s → %s\n", n, e.aliases[n].command))
+		fmt.Fprintf(&sb, "  %s → %s\n", n, e.aliases[n].command)
 	}
 	e.reply(p, msg.ReplyCtx, strings.TrimRight(sb.String(), "\n"))
 }
