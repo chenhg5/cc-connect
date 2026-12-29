@@ -6,22 +6,45 @@ import (
 	"strings"
 )
 
-// pickerScopeID binds a displayed choice to this store instance. Different
-// workspaces may both have local session s1; an old choice must not resolve in
-// the new workspace. This is a staleness guard, not an authorization boundary.
+// pickerScopeID binds a displayed choice to this store. Different workspaces
+// may both have local session s1; an old choice must not resolve in the new
+// workspace. This is a staleness guard, not an authorization boundary.
+//
+// The scope is persisted with the store snapshot so a /list card stays valid
+// when the manager is recreated from the same file (idle workspace reaping in
+// multi-workspace mode, or a process restart). Only /dir changes call
+// invalidatePickerScope and rotate it.
 func (sm *SessionManager) pickerScopeID() string {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if sm.pickerScope == "" {
 		sm.pickerScope = GenerateToken(16)
+		// Persist the freshly minted scope right away: a /list card can be
+		// shown before any other state change, and the store may be reaped
+		// or restarted before the next Save. Without this write the new
+		// manager would mint a different token and the card would fail.
+		sm.saveLocked()
 	}
 	return sm.pickerScope
 }
 
+// pickerScopeCurrent returns the current scope without minting one. A manager
+// that has not shown a picker yet has no valid scope to match against.
+func (sm *SessionManager) pickerScopeCurrent() string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.pickerScope
+}
+
+// invalidatePickerScope rotates the scope so choices shown before a /dir
+// change cannot resolve afterwards. The rotated value is persisted at once so
+// a manager rebuilt from the same file before the next Save still rejects the
+// pre-change choices.
 func (sm *SessionManager) invalidatePickerScope() {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	sm.pickerScope = ""
+	sm.pickerScope = GenerateToken(16)
+	sm.saveLocked()
 }
 
 func sessionPickerID(id string) string {
@@ -46,7 +69,7 @@ func matchSessionPicker(candidates []AgentSessionInfo, sm *SessionManager, query
 	if !valid || len(scope) < 24 || len(scope) > 32 || len(id) != 16 {
 		return nil, false
 	}
-	if sm == nil || scope != sm.pickerScopeID() {
+	if sm == nil || scope != sm.pickerScopeCurrent() {
 		return nil, true
 	}
 	var selected *AgentSessionInfo

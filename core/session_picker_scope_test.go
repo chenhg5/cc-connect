@@ -65,3 +65,55 @@ func TestSessionPickerScope_PreservesOrdinaryIDPrefixedNames(t *testing.T) {
 		t.Fatalf("ordinary custom name changed meaning: %+v", got)
 	}
 }
+
+func TestSessionPickerScope_SurvivesStoreRecreation(t *testing.T) {
+	path := t.TempDir() + "/sessions.json"
+	a := NewSessionManager(path)
+	candidates := []AgentSessionInfo{{ID: "s1"}, {ID: localSessionPrefix + "s2"}}
+	query := sessionPickerQuery(a, candidates[0].ID)
+
+	// Simulate idle workspace reaping: the manager is discarded and rebuilt
+	// from the same store file before any other state change is saved.
+	b := NewSessionManager(path)
+	selected, explicit := matchSessionPicker(candidates, b, query)
+	if !explicit || selected == nil || selected.ID != "s1" {
+		t.Fatalf("card from before store recreation resolved to %+v (explicit=%v)", selected, explicit)
+	}
+	// The rebuilt manager keeps using the persisted scope for new cards.
+	if got := sessionPickerQuery(b, candidates[1].ID); got == query {
+		t.Fatal("different targets must not share a picker reference")
+	}
+	if selected, _ := matchSessionPicker(candidates, b, sessionPickerQuery(b, candidates[1].ID)); selected == nil || selected.ID != candidates[1].ID {
+		t.Fatalf("new card after recreation resolved to %+v", selected)
+	}
+}
+
+func TestSessionPickerScope_DirChangeRotatesPersistedScope(t *testing.T) {
+	path := t.TempDir() + "/sessions.json"
+	a := NewSessionManager(path)
+	candidates := []AgentSessionInfo{{ID: "s1"}}
+	query := sessionPickerQuery(a, candidates[0].ID)
+
+	a.invalidatePickerScope()
+	if selected, _ := matchSessionPicker(candidates, a, query); selected != nil {
+		t.Fatal("reference survived a working-directory generation change")
+	}
+	b := NewSessionManager(path)
+	if selected, _ := matchSessionPicker(candidates, b, query); selected != nil {
+		t.Fatal("reference survived a working-directory change across store recreation")
+	}
+}
+
+func TestSessionPickerScope_StoreWithoutPickerRejectsForeignReferences(t *testing.T) {
+	path := t.TempDir() + "/sessions.json"
+	a := NewSessionManager(path)
+	candidates := []AgentSessionInfo{{ID: "s1"}}
+	query := sessionPickerQuery(a, "s1")
+
+	// A fresh store that never showed a picker must not mint a scope just to
+	// compare against an incoming reference.
+	b := NewSessionManager("")
+	if selected, explicit := matchSessionPicker(candidates, b, query); !explicit || selected != nil {
+		t.Fatalf("reference resolved in unrelated store: %+v (explicit=%v)", selected, explicit)
+	}
+}
