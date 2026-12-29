@@ -40,6 +40,15 @@ admin_from = "untouched"
 type = "codex"
 `
 
+const processMessagesSettingsFixture = `# keep this introduction
+language = "en" # language note
+
+[display]
+thinking_messages = true # tm note
+tool_messages = true # existing display note
+process_messages = true # pm note
+`
+
 func TestSaveGlobalSettingsPreservesUneditedDocument(t *testing.T) {
 	path := writeConfigFixture(t, preservedSettingsFixture)
 	patchConfigPath(t, path)
@@ -56,6 +65,44 @@ func TestSaveGlobalSettingsPreservesUneditedDocument(t *testing.T) {
 	want = strings.Replace(want, `tool_messages = true # existing display note`, `tool_messages = false # existing display note`, 1)
 	if string(got) != want {
 		t.Fatalf("global settings rewrote unrelated TOML:\n%s", got)
+	}
+}
+
+func TestSaveGlobalSettingsPreservesProcessMessagesAndOtherSettings(t *testing.T) {
+	path := writeConfigFixture(t, processMessagesSettingsFixture)
+	patchConfigPath(t, path)
+	thinking := false
+	if err := SaveGlobalSettings(GlobalSettingsUpdate{ThinkingMessages: &thinking}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "process_messages = true # pm note") {
+		t.Fatalf("saving thinking_messages overwrote process_messages:\n%s", got)
+	}
+	if !strings.Contains(string(got), "thinking_messages = false # tm note") {
+		t.Fatalf("thinking_messages edit was not applied:\n%s", got)
+	}
+}
+
+func TestSaveGlobalSettingsUpdatesProcessMessagesAndPreservesSettings(t *testing.T) {
+	path := writeConfigFixture(t, processMessagesSettingsFixture)
+	patchConfigPath(t, path)
+	disabled := false
+	if err := SaveGlobalSettings(GlobalSettingsUpdate{ProcessMessages: &disabled}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "process_messages = false # pm note") {
+		t.Fatalf("process_messages was not updated:\n%s", got)
+	}
+	if !strings.Contains(string(got), "language = \"en\" # language note") {
+		t.Fatalf("saving process_messages rewrote unrelated settings:\n%s", got)
 	}
 }
 

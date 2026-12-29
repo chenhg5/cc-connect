@@ -269,6 +269,7 @@ type DisplayConfig struct {
 	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
 	HideAgentFooter      *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
+	ProcessMessages      *bool   `toml:"process_messages"`       // whether process messages are shown; default false
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
@@ -1118,6 +1119,18 @@ func EffectiveDisplay(cfg *Config, proj *ProjectConfig) (mode string, thinkingMe
 	)
 
 	return
+}
+
+// EffectiveProcessMessages reports whether process messages are enabled.
+// Resolution: project [display] > global [display] > default false.
+func EffectiveProcessMessages(cfg *Config, proj *ProjectConfig) bool {
+	if proj != nil && proj.Display != nil && proj.Display.ProcessMessages != nil {
+		return *proj.Display.ProcessMessages
+	}
+	if cfg != nil && cfg.Display.ProcessMessages != nil {
+		return *cfg.Display.ProcessMessages
+	}
+	return false
 }
 
 // EffectiveHistoryMaxLen returns the per-entry /history truncation length.
@@ -4161,6 +4174,11 @@ func GetGlobalSettings() map[string]any {
 	} else {
 		result["history_max_len"] = 1000
 	}
+	if cfg.Display.ProcessMessages != nil {
+		result["process_messages"] = *cfg.Display.ProcessMessages
+	} else {
+		result["process_messages"] = false
+	}
 	// Stream preview
 	spEnabled := true
 	if cfg.StreamPreview.Enabled != nil {
@@ -4203,6 +4221,7 @@ type GlobalSettingsUpdate struct {
 	ThinkingMaxLen     *int    `json:"thinking_max_len"`
 	ToolMessages       *bool   `json:"tool_messages"`
 	ToolMaxLen         *int    `json:"tool_max_len"`
+	ProcessMessages    *bool   `json:"process_messages"`
 	StreamPreviewOn    *bool   `json:"stream_preview_enabled"`
 	StreamPreviewIntMs *int    `json:"stream_preview_interval_ms"`
 	RateLimitMax       *int    `json:"rate_limit_max_messages"`
@@ -4250,6 +4269,9 @@ func SaveGlobalSettings(u GlobalSettingsUpdate) error {
 	}
 	if u.ToolMaxLen != nil {
 		cfg.Display.ToolMaxLen = u.ToolMaxLen
+	}
+	if u.ProcessMessages != nil {
+		cfg.Display.ProcessMessages = u.ProcessMessages
 	}
 	if u.StreamPreviewOn != nil {
 		cfg.StreamPreview.Enabled = u.StreamPreviewOn

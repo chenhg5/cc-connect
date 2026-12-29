@@ -433,6 +433,8 @@
     "toolMessagesHint": "顯示或隱藏工具呼叫進度訊息",
     "toolMaxLen": "工具最大長度",
     "toolMaxLenHint": "工具使用訊息的最大字元數；0 = 不截斷",
+    "processMessages": "過程訊息",
+    "processMessagesHint": "將中間訊息收攏進折疊卡片；card_mode 為 rich 時不生效",
     "streamPreviewEnabled": "即時預覽",
     "streamPreviewEnabledHint": "回答產生時就在聊天中顯示。",
     "streamPreviewInterval": "預覽間隔（毫秒）",

@@ -378,6 +378,7 @@ type DisplayCfg struct {
 	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
 	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
 	ToolMessages     bool
+	ProcessMessages  bool   // fold intermediate messages into cards (platforms with ProcessMessageWriter only)
 	HistoryMaxLen    *int   // max runes for /history entries; nil = default, 0 = no truncation
 	HideAgentFooter  bool   // strip model/token footer lines emitted as agent text
 	Narration        string // "message" (default) or "progress"; see narrationInProgress
@@ -714,6 +715,7 @@ type interactiveState struct {
 	platform                 Platform
 	replyCtx                 any
 	currentMessageID         string
+	turnID                   string // sessionKey:msgID of the active turn; guards async /stop
 	currentActorID           string
 	currentTaskSessionKey    string
 	lastRecallProbeMessageID string
@@ -1262,6 +1264,48 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
 	e.display = cfg
+}
+
+// SetProcessMessages enables or disables folded intermediate-message cards.
+// The actual capture is decided per turn by ProcessMessageCollector.Captures(),
+// which also requires the platform to implement ProcessMessageWriter.
+func (e *Engine) SetProcessMessages(enabled bool) {
+	e.display.ProcessMessages = enabled
+}
+
+// processMessageAgentTitle returns the header title for process-message cards,
+// matching the thinking card's "<Agent> · Completed/Done" convention so the two
+// card types look consistent in the chat.
+func (e *Engine) processMessageAgentTitle() string {
+	// Same label + status convention as the thinking card (progressStateMeta).
+	agent := normalizeProgressAgentLabel(e.agent.Name())
+	if e.i18n.IsZhLike() {
+		return fmt.Sprintf("%s · 已完成", agent)
+	}
+	return fmt.Sprintf("%s · Completed", agent)
+}
+
+// processCardLabels returns the localized status labels for live process cards.
+func (e *Engine) processCardLabels() ProcessCardLabels {
+	return ProcessCardLabels{
+		Running:    e.i18n.T(MsgProcessRunning),
+		Completed:  e.i18n.T(MsgProcessCompleted),
+		Stopped:    e.i18n.T(MsgProcessStopped),
+		Failed:     e.i18n.T(MsgProcessFailed),
+		Silent:     e.i18n.T(MsgProcessSilent),
+		StopButton: e.i18n.T(MsgProcessStopButton),
+	}
+}
+
+// isAutomatedProcessTurn reports whether the turn was injected by cron/timer/
+// heartbeat rather than initiated by a real user. Automated turns never get a
+// live process card (they must stay silent in group chats and not spam).
+func isAutomatedProcessTurn(actorID string) bool {
+	switch strings.ToLower(strings.TrimSpace(actorID)) {
+	case "cron", "timer", "heartbeat":
+		return true
+	}
+	return false
 }
 
 // SetInstantReply configures the immediate confirmation reply.
@@ -7754,6 +7798,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
+	state.turnID = fmt.Sprintf("%s:%s", sessionKey, msgID)
 	state.mu.Unlock()
 	if msgID != "" {
 		state.mu.Lock()
@@ -7865,6 +7910,43 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	buildStreamCardContent := func(thinking string, tools []cardToolEntry, answer string) string {
 		return buildCardContent(workspaceRenderer(thinking), renderCardToolReferences(tools, workspaceRenderer), workspaceRenderer(answer))
 	}
+	// Folded process messages are a per-turn concern: decide once whether this
+	// turn is captured, before creating the preview (capture mode disables it).
+	// A streaming card capability takes priority over the one-shot writer; the
+	// two are mutually exclusive. Everything here is independent of the
+	// thinking-card streamPreview path.
+	automatedTurn := isAutomatedProcessTurn(state.currentActorID)
+	pmWriter, _ := state.platform.(ProcessMessageWriter)
+	var pmStreamer ProcessCardStreamer
+	// ProcessCardStarter is the capability probe: a platform must be able to
+	// start a streaming card before we route intermediate messages through it.
+	if starter, ok := state.platform.(ProcessCardStarter); ok {
+		pmStreamer = starter.ProcessCardStreamer()
+	}
+	var pmTurnID string
+	if pmStreamer != nil {
+		pmTurnID = fmt.Sprintf("%s:%s", sessionKey, msgID)
+	}
+	collector := NewProcessMessageCollector(e.display.ProcessMessages && !automatedTurn && e.display.CardMode != "rich" && (pmWriter != nil || pmStreamer != nil), pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), pmStreamer, pmTurnID, e.processCardLabels())
+	// Single finalization point covering every early return (stop, send error,
+	// idle timeout, turn deadline) and the normal/channelClosed paths. Each
+	// path sets finishReason before returning.
+	finishReason := FinishCompleted
+	turnStopped := false // set when the user cancels/stops mid-turn
+	collectorFinalized := false
+	defer func() {
+		if collectorFinalized {
+			return
+		}
+		if err := collector.Finish(e.ctx, replyCtx, finishReason); err != nil {
+			slog.Warn("failed to finalize process messages", "error", err, "session", sessionKey)
+		}
+	}()
+	collectedStart := 0 // independent cursor: capturing never advances segmentStart
+	spCfg := e.streamPreview
+	if collector.Captures() {
+		spCfg.Enabled = false
+	}
 	// Narration "progress" (see narration.go): segments go into the progress
 	// card, nothing is previewed, and lastNarration is the last segment that
 	// went there, which answers a turn that ends on a tool call.
@@ -7877,7 +7959,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		narrationMode = e.narrationInProgress()
 		lastNarration = ""
 		previewCfg = e.streamPreview
-		if narrationMode {
+		if narrationMode || collector.Captures() {
 			previewCfg.Enabled = false
 		}
 	}
@@ -7911,6 +7993,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if agentSession == nil {
 		return
 	}
+	// Eagerly start the live process card OUTSIDE state.mu: Start does network
+	// I/O (card entity create + send), which must never run while holding the
+	// session state lock.
+	collector.Bind(e.ctx, replyCtx)
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
@@ -7992,6 +8078,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else {
 				sp.discard()
 			}
+			finishReason = FinishStopped
 			return
 		case event, ok = <-events:
 			if !ok {
@@ -8044,6 +8131,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				} else if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
 					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
 				}
+				finishReason = FinishFailed
 				return
 			}
 			continue
@@ -8065,8 +8153,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgQueuedMessageTimedOut))
 			e.cleanupInteractiveState(sessionKey, state)
+			finishReason = FinishFailed
 			return
 		case <-turnDeadlineCh:
+			finishReason = FinishFailed // all exits from this branch are failures
 			expireTurn()
 
 			// Two-phase shutdown: first try a graceful stop so the agent can
@@ -8105,6 +8195,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.cleanupInteractiveState(sessionKey, state)
 			return
 		case <-e.ctx.Done():
+			finishReason = FinishFailed
 			state.mu.Lock()
 			state.eventsNeedResync = true
 			state.mu.Unlock()
@@ -8112,6 +8203,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 
 		if state.isStopped() {
+			finishReason = FinishStopped
 			sp.discard()
 			state.mu.Lock()
 			state.eventsNeedResync = true
@@ -8146,6 +8238,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.mu.Lock()
 		p := state.platform
 		state.mu.Unlock()
+
+		// One seam for all intermediate boundaries. The collector owns the
+		// captured text and its own cursor; freeze/detach stay at the call
+		// sites so the default (switch-off) path is byte-for-byte unchanged.
+		flushBoundary := func(previewActive bool) {
+			segment := strings.Join(textParts[collectedStart:], "")
+			if collector.Captures() {
+				collector.Collect(segment)
+				collectedStart = len(textParts)
+				return
+			}
+			if !previewActive {
+				sendSegment(p, replyCtx, segment)
+			}
+			// Keep the private cursor in step with the original one so the
+			// switch-off path stays identical across multiple boundaries.
+			collectedStart = len(textParts)
+			segmentStart = len(textParts)
+			silentHold = false
+		}
 
 		// main codebase has no per-session quiet flag; pr309 referenced
 		// sessionQuiet which we drop. e.display.ThinkingMessages /
@@ -8182,6 +8294,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Claude Code emits this between a Stop-hook-rejected draft and its
 			// rewritten answer. Discard only per-segment assistant text state so
 			// final aggregation cannot concatenate the invalid draft.
+			collector.Abort()
+			collectedStart = 0
 			textParts = nil
 			segmentStart = 0
 			silentBoundary = 0
@@ -8241,14 +8355,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						textParts = append(textParts, "\n\n")
 					}
 				} else {
-					if sp.canPreview() {
+					previewActive := sp.canPreview()
+					if previewActive {
 						sp.freeze()
 						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
 					}
-					segmentStart = len(textParts)
+					flushBoundary(previewActive)
 				}
 				silentHold = false
 			}
@@ -8265,12 +8377,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Flush accumulated text segment before thinking display
 				previewActive := sp.canPreview()
 				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
-					}
-					segmentStart = len(textParts)
-					silentHold = false
+					flushBoundary(previewActive)
 				}
 				sp.freeze()
 				if previewActive {
@@ -8325,14 +8432,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						textParts = append(textParts, "\n\n")
 					}
 				} else {
-					if sp.canPreview() {
+					previewActive := sp.canPreview()
+					if previewActive {
 						sp.freeze()
 						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
 					}
-					segmentStart = len(textParts)
+					flushBoundary(previewActive)
 				}
 				silentHold = false
 			}
@@ -8375,12 +8480,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Flush accumulated text segment before tool display
 				previewActive := sp.canPreview()
 				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
-					}
-					segmentStart = len(textParts)
-					silentHold = false
+					flushBoundary(previewActive)
 				}
 				sp.freeze()
 				if previewActive {
@@ -8741,12 +8841,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Flush accumulated text segment before permission prompt
 			previewActive := sp.canPreview()
 			if len(textParts) > segmentStart {
-				if !previewActive {
-					segment := strings.Join(textParts[segmentStart:], "")
-					sendSegment(p, replyCtx, segment)
-				}
-				segmentStart = len(textParts)
-				silentHold = false
+				flushBoundary(previewActive)
 			}
 			// A permission prompt is a visible break in the rich-card stream.
 			// Finish the current card before waiting, then let the continuation
@@ -8970,9 +9065,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			// Folded turns keep segmentStart at 0 on purpose; skip the
+			// "all text" fallback so intermediate segments are not duplicated
+			// into the final reply.
+			// When folding is active, the collected segments are already on their
+			// way to the process card. The final reply must contain only the
+			// trailing text that was NOT collected (textParts[collectedStart:]).
+			// Using the full textParts here would re-broadcast every folded
+			// intermediate into the final answer (codex/opencode emit an empty
+			// EventResult.Content and rely entirely on these fallbacks).
+			uncollected := func() string {
+				if collector.Captures() {
+					if collectedStart < len(textParts) {
+						return strings.Join(textParts[collectedStart:], "")
+					}
+					return ""
+				}
+				return strings.Join(textParts, "")
+			}
+			if !collector.Captures() && len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
-			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
+			} else if fullResponse == "" && narrationMode && !collector.Captures() && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
 				// came after it, else the last narration. Skip that fallback
 				// when the turn was aborted so /stop and CancelTurn stay silent
@@ -8986,10 +9099,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 			} else if fullResponse == "" && len(textParts) > 0 {
-				fullResponse = strings.Join(textParts, "")
+				fullResponse = uncollected()
 			}
 			if standaloneSilentSegment && isSilentReply(fullResponse) {
-				if narrationMode {
+				if collector.Captures() {
+					fullResponse = uncollected()
+				} else if narrationMode {
 					if post := strings.Join(textParts[min(segmentStart, len(textParts)):], ""); strings.TrimSpace(post) != "" {
 						fullResponse = post
 					} else if lastNarration != "" {
@@ -9006,6 +9121,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					fullResponse = strings.Join(textParts, "")
 				}
 			}
+			// All text of this turn was folded into the process card and the
+			// agent produced no trailing final answer: stay silent (no
+			// "(empty response)" noise) but still finalize the card Completed.
+			foldedAllContent := false
 			if fullResponse == "" {
 				state.mu.Lock()
 				cancelled := state.turnCancelled
@@ -9017,6 +9136,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// User-aborted/cancelled mid-turn with no agent output: stay silent —
 					// the /stop ack already told the user. Reuses the NO_REPLY
 					// silent-delivery path so no "(empty response)" noise is sent.
+					if cancelled || stopped {
+						turnStopped = true
+					}
+					fullResponse = "NO_REPLY"
+				} else if collector.Captures() && len(textParts) > 0 && collectedStart >= len(textParts) {
+					foldedAllContent = true
 					fullResponse = "NO_REPLY"
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
@@ -9140,6 +9265,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						cleanResponse = stripped
 					}
 				}
+			}
+
+			// Only a non-silent turn may surface folded process messages.
+			// Reason is consumed by the deferred Finish at function exit.
+			if turnStopped {
+				finishReason = FinishStopped
+			} else if isSilent {
+				if foldedAllContent {
+					finishReason = FinishCompleted
+				} else {
+					finishReason = FinishSilent
+				}
+			} else {
+				finishReason = FinishCompleted
 			}
 
 			if !isSilent && deliveryLabel != "" {
@@ -9661,12 +9800,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.i18n.DetectAndSet(queued.content)
 				}
 
+				// The previous turn completed normally (finishReason was set on
+				// the one-shot path). Finalize its collector NOW, before we
+				// rebind the variable — otherwise the deferred Finish would
+				// apply to the new turn's collector and lose this one.
+				if err := collector.Finish(e.ctx, replyCtx, finishReason); err != nil {
+					slog.Warn("failed to finalize process messages before queued turn", "error", err, "session", sessionKey)
+				}
+				collectorFinalized = true
+
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
+				state.mu.Lock()
+				state.turnID = fmt.Sprintf("%s:%s", sessionKey, queued.messageID)
+				state.mu.Unlock()
 				textParts = nil
 				segmentStart = 0
 				commentaryFlushActive = false
 				commentaryTextSurfaced = false
+				silentBoundary = 0
+				pendingSilentSegment = ""
+				silentHold = false
 				toolCount = 0
 				turnStart = time.Now()
 				if turnDeadlineTimer != nil {
@@ -9691,6 +9845,24 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0
+				// The queued turn has its own platform/reply context, so it
+				// needs a fresh collector and cursor as well as a fresh preview.
+				queuedPMWriter, _ := queued.platform.(ProcessMessageWriter)
+				var queuedPMStreamer ProcessCardStreamer
+				if starter, ok := queued.platform.(ProcessCardStarter); ok {
+					queuedPMStreamer = starter.ProcessCardStreamer()
+				}
+				var queuedTurnID string
+				if queuedPMStreamer != nil {
+					queuedTurnID = fmt.Sprintf("%s:%s", sessionKey, queued.messageID)
+				}
+				finishReason = FinishCompleted // this queued turn starts fresh
+				turnStopped = false            // and is NOT the stopped previous turn
+				automatedTurn = synthetic || isAutomatedProcessTurn(queued.userID)
+				collector = NewProcessMessageCollector(e.display.ProcessMessages && !automatedTurn && e.display.CardMode != "rich" && (queuedPMWriter != nil || queuedPMStreamer != nil), queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), queuedPMStreamer, queuedTurnID, e.processCardLabels())
+				collector.Bind(e.ctx, queued.replyCtx)
+				collectorFinalized = false // new turn needs its own deferred Finish
+				collectedStart = 0
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
@@ -9859,7 +10031,16 @@ channelClosed:
 		p := state.platform
 		state.mu.Unlock()
 
-		fullResponse := strings.Join(textParts, "")
+		// On abnormal exit with folding active, the collected segments already
+		// went to the process card via collector.Finish below. Keep the final
+		// reply limited to the uncollected trailing text so intermediates are not
+		// broadcast twice.
+		var fullResponse string
+		if collector.Captures() && collectedStart < len(textParts) {
+			fullResponse = strings.Join(textParts[collectedStart:], "")
+		} else {
+			fullResponse = strings.Join(textParts, "")
+		}
 		session.AddHistoryWithMsgID("assistant", fullResponse, msgID)
 		// Persist immediately — this path runs on abnormal channel close,
 		// so deferring the save until the next foreground turn risks losing
@@ -9874,23 +10055,34 @@ channelClosed:
 		}
 
 		// Respect NO_REPLY even on abnormal exit so silent turns stay silent.
+		// finishReason is consumed by the deferred Finish at function exit.
 		if isSilentReply(fullResponse) {
+			finishReason = FinishSilent
 			sp.discard()
 			slog.Info("silent reply suppressed (channel closed)", "session", session.ID)
 			return
 		}
 		if stripped, ok := stripTrailingSilentWithBoundary(fullResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
 			if strings.TrimSpace(stripped) == "" {
+				finishReason = FinishSilent
 				sp.discard()
 				return
 			}
 			fullResponse = stripped
 		}
+		finishReason = FinishCompleted
 
-		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
+		// In folding mode segmentStart stays 0 on purpose, so the "unsent"
+		// boundary must come from collectedStart — otherwise every folded
+		// intermediate would be re-sent as the final reply on abnormal exit.
+		sendFrom := segmentStart
+		if collector.Captures() {
+			sendFrom = collectedStart
+		}
+		if (toolCount > 0 && sendFrom > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) || (collector.Captures() && sendFrom >= len(textParts)) {
 			sp.discard()
-			if segmentStart < len(textParts) {
-				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
+			if sendFrom < len(textParts) {
+				unsent := stripSilentRemainder(textParts[sendFrom:], silentBoundary-sendFrom, e.display.HideAgentFooter)
 				if unsent != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
 						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
@@ -15772,6 +15964,21 @@ func (e *Engine) cmdTTS(p Platform, msg *Message, args []string) {
 	}
 }
 
+// currentTurnMatches reports whether iKey is currently running expected. A
+// stale async /stop must be rejected at execution time, not at click time.
+func (e *Engine) currentTurnMatches(iKey, expected string) bool {
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[iKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	got := state.turnID
+	state.mu.Unlock()
+	return got == expected
+}
+
 func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// /stop only tears down the live agent process; it preserves the stored
 	// AgentSessionID so the next message can --resume the conversation. This
@@ -15780,6 +15987,10 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// latest forked session, so resuming after /stop is safe and no longer
 	// triggers the recycling loop from issue #830.
 	iKey := e.interactiveKeyForMessage(msg)
+	if msg.ExpectedTurnID != "" && !e.currentTurnMatches(iKey, msg.ExpectedTurnID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProcessStale))
+		return
+	}
 	sideStopped := false
 	if _, sessions, interactiveKey, err := e.commandContext(p, msg); err == nil {
 		activeID := sessions.ActiveSessionID(e.messageLaneKey(msg))
@@ -15810,15 +16021,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return

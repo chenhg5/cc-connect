@@ -19925,3 +19925,126 @@ func TestFailedSendClearsRetryRecord(t *testing.T) {
 		t.Fatal("/retry reverted an agent turn after a failed send")
 	}
 }
+
+// Owner review on #2726: a stop button's /stop is dispatched asynchronously.
+// If the clicked turn ends and a new turn starts BEFORE dispatch, the late
+// /stop must be rejected against the expected engine turn/generation.
+func TestCmdStop_ExpectedTurnIDRejectsStaleTurn(t *testing.T) {
+	sess := newControllableSession("s1")
+	agent := &controllableAgent{nextSession: sess}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+
+	key := "test:user1"
+	active := e.sessions.GetOrCreateActive(key)
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+		busySession:  active,
+		turnID:       key + ":msg-new",
+	}
+	e.interactiveMu.Unlock()
+	active.SetAgentSessionID("s1", "controllable")
+
+	// The stale stop click is dispatched only after the new turn started.
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx", Content: "/stop", ExpectedTurnID: key + ":msg-old"})
+	if n := sess.cancelCalls.Load(); n != 0 {
+		t.Fatalf("stale /stop cancelled the new turn %d times", n)
+	}
+	if got := p.getSent(); len(got) == 0 || !strings.Contains(got[len(got)-1], "This turn has ended") {
+		t.Fatalf("stale /stop reply = %#v, want stale notice", got)
+	}
+
+	// A stop bound to the current turn still works.
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx", Content: "/stop", ExpectedTurnID: key + ":msg-new"})
+	if n := sess.cancelCalls.Load(); n != 1 {
+		t.Fatalf("matching /stop CancelTurn calls = %d, want 1", n)
+	}
+}
+
+// Owner review on #2726: the engine must bind turnID at the START of each real
+// turn (not just in a hand-built fixture), otherwise a stale /stop can't be
+// distinguished from the active turn.
+func TestProcessInteractiveEvents_TurnIDSetAtTurnStart(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	key := "test:turn-id-start"
+	session := e.sessions.GetOrCreateActive(key)
+	s := newControllableSession("turn-id-start")
+	s.events <- Event{Type: EventText, Content: "answer"}
+	s.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx", busySession: session}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	e.processInteractiveEvents(state, session, e.sessions, key, "m1", time.Now(), nil, nil, "ctx", 0)
+	state.mu.Lock()
+	got := state.turnID
+	state.mu.Unlock()
+	if got != key+":m1" {
+		t.Fatalf("turnID after turn 1 = %q, want %q", got, key+":m1")
+	}
+}
+
+// Owner review on #2726: a stop button clicked on turn 1, dispatched only
+// AFTER queued turn 2 has started, must leave turn 2 untouched. This drives
+// real processInteractiveEvents so it covers both turnID assignments (start
+// of turn 1 and queued dispatch of turn 2), not just cmdStop's ID comparison.
+func TestProcessInteractiveEvents_TurnIDGuardsStaleStopAcrossQueuedTurns(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	key := "test:stop-barrier"
+	session := e.sessions.GetOrCreateActive(key)
+	s := &queuedTurnSession{controllableAgentSession: newControllableSession("stop-barrier"), next: []Event{
+		{Type: EventText, Content: "second"},
+		{Type: EventResult, Content: "second", Done: true},
+	}}
+	for _, ev := range []Event{
+		{Type: EventText, Content: "first"},
+		{Type: EventResult, Content: "first", Done: true},
+	} {
+		s.events <- ev
+	}
+	state := &interactiveState{
+		agentSession: s, platform: p, replyCtx: "ctx", busySession: session,
+		pendingMessages: []queuedMessage{{platform: p, replyCtx: "ctx", content: "next", messageID: "m2"}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+	session.SetAgentSessionID("stop-barrier", "controllable")
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "m1", time.Now(), nil, nil, "ctx", 0)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turns did not complete")
+	}
+	state.mu.Lock()
+	got := state.turnID
+	state.mu.Unlock()
+	if got != key+":m2" {
+		t.Fatalf("turnID after queued turn = %q, want %q", got, key+":m2")
+	}
+
+	// Late dispatch of turn 1's stop button while turn 2 is active.
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx", Content: "/stop", ExpectedTurnID: key + ":m1"})
+	if n := s.cancelCalls.Load(); n != 0 {
+		t.Fatalf("stale /stop cancelled turn 2 (%d calls)", n)
+	}
+	// A stop bound to turn 2 still works.
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx", Content: "/stop", ExpectedTurnID: key + ":m2"})
+	if n := s.cancelCalls.Load(); n != 1 {
+		t.Fatalf("matching /stop CancelTurn calls = %d, want 1", n)
+	}
+}

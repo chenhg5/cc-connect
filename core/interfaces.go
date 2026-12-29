@@ -371,6 +371,62 @@ type ProgressUpdateThrottler interface {
 	ProgressUpdateInterval() time.Duration
 }
 
+// ProcessMessageWriter is an optional Platform capability for platforms that
+// can render a turn's intermediate messages as folded cards (one-shot, after
+// the turn is known to be non-silent).
+type ProcessMessageWriter interface {
+	WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title, panelTitle string) error
+}
+
+// FinishReason tells a ProcessCardStreamer how to finalize a live card.
+type FinishReason int
+
+const (
+	FinishCompleted FinishReason = iota // green "已完成"
+	FinishStopped                       // orange "已停止"
+	FinishFailed                        // red "已失败"
+	FinishSilent                        // grey "已结束（无答复）" — no delete
+)
+
+// ProcessCardStarter is the capability probe for a Platform that can stream
+// process cards. Separating the probe lets the engine decide whether to route
+// intermediate messages through the streaming path at all.
+type ProcessCardStarter interface {
+	ProcessCardStreamer() ProcessCardStreamer
+}
+
+// ProcessCardLabels carries localized status labels for a live process card.
+// The renderer shows Running as the fixed first panel entry while the turn is
+// working and swaps it for the terminal label matching FinishReason.
+type ProcessCardLabels struct {
+	Running    string
+	Completed  string
+	Stopped    string
+	Failed     string
+	Silent     string
+	StopButton string
+}
+
+// ProcessCardStreamer is an optional Platform capability for streaming a
+// turn's intermediate messages into a live card with a stop button. It is
+// deliberately separate from streamPreview so the thinking-card path is
+// untouched. The adapter owns byte budgeting, card sealing and numbering.
+type ProcessCardStreamer interface {
+	// Start creates the first card with a working header, the fixed first
+	// panel entry (labels.Running), and a stop button whose value carries
+	// session_key + turn_id. Called eagerly at turn start (when the collector
+	// is bound) so the user sees progress and can stop the turn even when no
+	// intermediate segment arrives.
+	Start(ctx context.Context, replyCtx any, turnID, title, panelTitle string, labels ProcessCardLabels) error
+	// Append streams one segment; sealing/renumbering is internal.
+	Append(ctx context.Context, segment string) error
+	// Reset drops already-appended segments from the live card(s) while
+	// keeping the card and its fixed first entry (used after a rejected hook).
+	Reset(ctx context.Context) error
+	// Finish finalizes ALL cards with the given reason. Called exactly once.
+	Finish(ctx context.Context, reason FinishReason) error
+}
+
 // ButtonOption represents a clickable inline button.
 type ButtonOption struct {
 	Text string // display text on the button

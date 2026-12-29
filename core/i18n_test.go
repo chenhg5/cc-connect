@@ -98,6 +98,23 @@ func TestI18n_AllKeysHaveEnglish(t *testing.T) {
 	}
 }
 
+func TestI18n_ProcessMessage(t *testing.T) {
+	translations, ok := messages[MsgProcessMessage]
+	if !ok {
+		t.Fatal("MsgProcessMessage missing from messages map")
+	}
+	for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+		got, ok := translations[lang]
+		if !ok {
+			t.Errorf("MsgProcessMessage missing translation for %s", lang)
+			continue
+		}
+		if got == "" {
+			t.Errorf("MsgProcessMessage empty translation for %s", lang)
+		}
+	}
+}
+
 func TestDetectLanguage(t *testing.T) {
 	tests := []struct {
 		text     string

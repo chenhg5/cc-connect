@@ -451,6 +451,10 @@ type Message struct {
 	// SessionKey instead of the active one (set by the web chat when the user
 	// picked another session). The active session is left unchanged.
 	TargetSessionID string
+	// ExpectedTurnID binds an async control event (e.g. a process-card stop
+	// button) to the engine turn that was active when the click was made. The
+	// engine rejects the control if a different turn is active at execution.
+	ExpectedTurnID string
 	// IsPermissionResponse is set by inline-button / card-action paths in
 	// platforms when a synthesized message is forwarded as a permission
 	// decision (e.g. Telegram handleCallbackQuery for perm:allow/deny,
