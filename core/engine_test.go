@@ -3440,6 +3440,24 @@ func TestEngine_Alias(t *testing.T) {
 	}
 }
 
+func TestEngine_ExactOnlyAlias(t *testing.T) {
+	e := newTestEngine()
+	e.SetAlias("report", "/help", true)
+	e.AddAlias("show", "/list")
+	e.SetAlias("show report", "/status", true)
+
+	for _, tc := range []struct{ text, want string }{
+		{"report", "/help"},
+		{"report tomorrow's weather", "report tomorrow's weather"},
+		{"show report", "/status"},
+		{"show other", "/list other"},
+	} {
+		if got := e.resolveAlias(tc.text); got != tc.want {
+			t.Errorf("resolveAlias(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
 func TestEngine_ClearAliases(t *testing.T) {
 	e := newTestEngine()
 	e.AddAlias("帮助", "/help")
@@ -7489,9 +7507,7 @@ func TestHandleMessage_ExtraContentPreservedThroughAlias(t *testing.T) {
 	agent := &stubAgent{}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
-	e.aliasMu.Lock()
-	e.aliases["hi"] = "hello world"
-	e.aliasMu.Unlock()
+	e.AddAlias("hi", "hello world")
 
 	msg := &Message{
 		SessionKey:   "test:user1",

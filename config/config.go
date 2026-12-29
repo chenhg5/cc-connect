@@ -725,8 +725,9 @@ type PlatformConfig struct {
 
 // AliasConfig maps a trigger string to a command (e.g. "帮助" → "/help").
 type AliasConfig struct {
-	Name    string `toml:"name"`    // trigger text (e.g. "帮助")
-	Command string `toml:"command"` // target command (e.g. "/help")
+	Name      string `toml:"name"`    // trigger text (e.g. "帮助")
+	Command   string `toml:"command"` // target command (e.g. "/help")
+	ExactOnly bool   `toml:"exact_only,omitempty"`
 }
 
 // CommandConfig defines a user-customizable slash command that expands a prompt template or executes a shell command.
@@ -2059,7 +2060,7 @@ func RemoveCommand(name string) error {
 	})
 }
 
-// AddAlias adds a global alias and persists to config.
+// AddAlias adds a global alias or updates an existing command without changing its matching mode.
 func AddAlias(alias AliasConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
@@ -2069,7 +2070,7 @@ func AddAlias(alias AliasConfig) error {
 	}
 	for i, a := range cfg.Aliases {
 		if a.Name == alias.Name {
-			cfg.Aliases[i] = alias
+			cfg.Aliases[i].Command = alias.Command
 			return saveDocumentPatch(data, cfg, func(raw string) (string, error) { return patchAliasCommand(raw, i, alias.Command) })
 		}
 	}

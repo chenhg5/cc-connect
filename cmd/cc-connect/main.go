@@ -583,9 +583,7 @@ func main() {
 		})
 
 		// Wire global aliases
-		for _, a := range cfg.Aliases {
-			engine.AddAlias(a.Name, a.Command)
-		}
+		registerAliases(engine, cfg.Aliases)
 		engine.SetAliasSaveAddFunc(func(name, command string) error {
 			return config.AddAlias(config.AliasConfig{Name: name, Command: command})
 		})
@@ -1926,6 +1924,12 @@ func applyHistoryBootstrapConfig(proj *config.ProjectConfig, engine *core.Engine
 	engine.SetHistoryBootstrap(enabled, derefInt(proj.HistoryBootstrap.MaxEntries), derefInt(proj.HistoryBootstrap.MaxTokens))
 }
 
+func registerAliases(engine *core.Engine, aliases []config.AliasConfig) {
+	for _, alias := range aliases {
+		engine.SetAlias(alias.Name, alias.Command, alias.ExactOnly)
+	}
+}
+
 // reloadConfig re-reads config.toml and applies hot-reloadable settings
 // (display, providers, commands) to the given engine.
 func reloadConfig(configPath, projName string, engine *core.Engine) (*core.ConfigReloadResult, error) {
@@ -2059,9 +2063,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload aliases
 	engine.ClearAliases()
-	for _, a := range cfg.Aliases {
-		engine.AddAlias(a.Name, a.Command)
-	}
+	registerAliases(engine, cfg.Aliases)
 
 	// Reload banned words
 	engine.SetBannedWords(cfg.BannedWords)

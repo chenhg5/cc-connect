@@ -1744,6 +1744,36 @@ func TestCUJ_A1_FirstMessageGetsReply(t *testing.T) {
 	}
 }
 
+func TestCUJ_A30_ExactAliasKeepsLongerMessagesAsChat(t *testing.T) {
+	env := newCUJEnv(t)
+	env.engine.SetAlias("report", "/help", true)
+
+	env.userSends("alex", "report")
+	env.waitFor("help text", 2*time.Second, func() bool {
+		return env.sentContains(env.engine.i18n.T(MsgHelp))
+	})
+
+	env.userSends("alex", "/alias add report /alias")
+	env.waitFor("alias updated", 2*time.Second, func() bool {
+		return env.sentContains(env.engine.i18n.Tf(MsgAliasAdded, "report", "/alias"))
+	})
+
+	env.userSends("alex", "report")
+	env.waitFor("updated command", 2*time.Second, func() bool {
+		return env.sentContains(env.engine.i18n.Tf(MsgAliasListHeader, 1))
+	})
+
+	const text = "report tomorrow's weather"
+	key := env.userSends("alex", text)
+	env.waitFor("ordinary chat reply", 2*time.Second, func() bool {
+		return env.lastSent() == "ok"
+	})
+	history := env.activeSession(key).GetHistory(2)
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != text {
+		t.Fatalf("expected the original chat message, got %v", history)
+	}
+}
+
 // CUJ-A2 · Multi-turn dialogue: agent receives prior history in subsequent
 // prompts. Asserts the history-injection contract end-to-end.
 func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
