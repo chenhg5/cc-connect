@@ -396,6 +396,11 @@ type RateLimitCfg struct {
 	Window      time.Duration // sliding window size
 }
 
+type commandAlias struct {
+	command   string
+	exactOnly bool
+}
+
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
 	permissionReview      atomic.Pointer[permissionReviewPolicy]
@@ -446,7 +451,7 @@ type Engine struct {
 
 	commands *CommandRegistry
 	skills   *SkillRegistry
-	aliases  map[string]string // trigger → command (e.g. "帮助" → "/help")
+	aliases  map[string]commandAlias
 	aliasMu  sync.RWMutex
 
 	aliasSaveAddFunc func(name, command string) error
@@ -1109,7 +1114,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		display:                    DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true, CardMode: "legacy"},
 		commands:                   NewCommandRegistry(),
 		skills:                     NewSkillRegistry(),
-		aliases:                    make(map[string]string),
+		aliases:                    make(map[string]commandAlias),
 		interactiveStates:          make(map[string]*interactiveState),
 		relayStopped:               make(map[string]bool),
 		taskStatuses:               NewTaskStatusStore(taskStatusPath(sessionStorePath)),
@@ -1562,11 +1567,16 @@ func (e *Engine) ClearCommands(source string) {
 	e.commands.ClearSource(source)
 }
 
-// AddAlias registers a command alias.
+// AddAlias registers an alias that forwards trailing arguments to its command.
 func (e *Engine) AddAlias(name, command string) {
+	e.SetAlias(name, command, false)
+}
+
+// SetAlias registers or replaces an alias. An exact-only alias must match the whole message.
+func (e *Engine) SetAlias(name, command string, exactOnly bool) {
 	e.aliasMu.Lock()
 	defer e.aliasMu.Unlock()
-	e.aliases[name] = command
+	e.aliases[name] = commandAlias{command: command, exactOnly: exactOnly}
 }
 
 func (e *Engine) SetAliasSaveAddFunc(fn func(name, command string) error) {
@@ -1581,7 +1591,7 @@ func (e *Engine) SetAliasSaveDelFunc(fn func(name string) error) {
 func (e *Engine) ClearAliases() {
 	e.aliasMu.Lock()
 	defer e.aliasMu.Unlock()
-	e.aliases = make(map[string]string)
+	e.aliases = make(map[string]commandAlias)
 }
 
 // resolveDisabledCmds resolves a list of command names (including "*" wildcard)
@@ -3378,17 +3388,15 @@ func (e *Engine) resolveAlias(content string) string {
 	}
 
 	// Exact match on full content
-	if cmd, ok := e.aliases[content]; ok {
-		return cmd
+	if alias, ok := e.aliases[content]; ok {
+		return alias.command
 	}
 
 	// Match first word, append remaining args
-	parts := strings.SplitN(content, " ", 2)
-	if cmd, ok := e.aliases[parts[0]]; ok {
-		if len(parts) > 1 {
-			return cmd + " " + parts[1]
+	if name, args, found := strings.Cut(content, " "); found {
+		if alias, ok := e.aliases[name]; ok && !alias.exactOnly {
+			return alias.command + " " + args
 		}
-		return cmd
 	}
 	return content
 }
@@ -20231,7 +20239,7 @@ func (e *Engine) renderAliasCard() *Card {
 	sb.WriteString(fmt.Sprintf(e.i18n.T(MsgAliasListHeader), len(e.aliases)))
 	sb.WriteString("\n")
 	for _, n := range names {
-		sb.WriteString(fmt.Sprintf("`%s` → `%s`\n", n, e.aliases[n]))
+		fmt.Fprintf(&sb, "`%s` → `%s`\n", n, e.aliases[n].command)
 	}
 
 	return NewCard().Title(e.i18n.T(MsgCardTitleAlias), "purple").
@@ -21946,7 +21954,7 @@ func (e *Engine) cmdAliasList(p Platform, msg *Message) {
 	sort.Strings(names)
 
 	for _, n := range names {
-		sb.WriteString(fmt.Sprintf("  %s → %s\n", n, e.aliases[n]))
+		fmt.Fprintf(&sb, "  %s → %s\n", n, e.aliases[n].command)
 	}
 	e.reply(p, msg.ReplyCtx, strings.TrimRight(sb.String(), "\n"))
 }
@@ -21963,7 +21971,9 @@ func (e *Engine) cmdAliasAdd(p Platform, msg *Message, args []string) {
 	}
 
 	e.aliasMu.Lock()
-	e.aliases[name] = command
+	alias := e.aliases[name]
+	alias.command = command
+	e.aliases[name] = alias
 	e.aliasMu.Unlock()
 
 	if e.aliasSaveAddFunc != nil {

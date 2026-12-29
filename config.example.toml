@@ -801,9 +801,9 @@ level = "info" # debug, info, warn, error
 # Create aliases for commands — like Linux shell aliases.
 # 为命令创建别名，类似 Linux shell 的 alias。
 #
-# When a user sends a message matching the alias trigger (exact match on first
-# word), it is automatically replaced with the target command.
-# 当用户发送的消息首词匹配别名触发词时，自动替换为目标命令。
+# A full-message match takes priority. By default, a matching first word also
+# triggers the command and forwards the rest of the message as arguments.
+# 优先匹配整条消息。默认也会匹配首词，并将后面的内容作为命令参数。
 #
 # Example: typing "帮助" triggers "/help", typing "新建 测试" triggers "/new 测试".
 # 示例：输入"帮助"触发 "/help"，输入"新建 测试"触发 "/new 测试"。
@@ -819,6 +819,8 @@ level = "info" # debug, info, warn, error
 # [[aliases]]
 # name = "列表"
 # command = "/list"
+# exact_only = true  # "列表" runs /list, "列表 详情" stays ordinary chat.
+#                    # 仅整条消息为“列表”时执行 /list，“列表 详情”仍是普通聊天。
 
 #
 # You can also add/remove aliases at runtime via chat:

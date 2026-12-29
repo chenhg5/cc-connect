@@ -21,6 +21,7 @@ prompt = "review"
 [[aliases]]
 name = "d" # keep alias note
 command = "/deploy" # keep value note
+exact_only = true # keep matching mode
 
 [[aliases]]
 name = "r"
@@ -58,6 +59,12 @@ func TestCommandAliasCRUDPreservesDocument(t *testing.T) {
 				t.Fatal(err)
 			}
 			text := string(got)
+			if tc.name == "update alias" {
+				aliases := readTestConfig(t).Aliases
+				if len(aliases) != 2 || !aliases[0].ExactOnly || aliases[1].ExactOnly {
+					t.Fatalf("unexpected alias matching modes: %+v", aliases)
+				}
+			}
 			if !strings.HasPrefix(text, "# keep introduction\nlanguage = \"en\"\nunknown_top = \"keep\"") || !strings.Contains(text, `name = "alpha"`) || !strings.Contains(text, tc.want) || tc.absent != "" && strings.Contains(text, tc.absent) {
 				t.Fatalf("unrelated document changed or edit missing:\n%s", text)
 			}
