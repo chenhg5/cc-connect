@@ -98,9 +98,12 @@ jobs:
           gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $PRE
 
       - name: Mirror release to Gitee
-        # Optional best-effort mirror: GitHub publish above is authoritative.
-        # Skipped when the GITEE_TOKEN secret is not configured, and an
-        # unreachable/slow Gitee never fails the release.
+        # Best-effort mirror of the GitHub release to Gitee (deng_chenlong/cc-connect).
+        # Order matters: push the tag FIRST so Gitee's tag lands on the same commit
+        # as GitHub's (creating the release with target_commitish=main used to put
+        # the tag on whatever stale commit Gitee's main pointed at). Uploads from
+        # GitHub-hosted runners sometimes stall, so each file is retried and
+        # failures are reported; a slow Gitee never fails the release.
         continue-on-error: true
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -116,7 +119,20 @@ jobs:
           PRE_FLAG=true
           case "$TAG" in *-*) ;; *) PRE_FLAG=false ;; esac
 
-          # Reuse an existing release for this tag, or create a new one.
+          # 1. Push the tag itself, then use its commit as the release target.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          TAG_SHA=$(git rev-parse HEAD)
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git push --force "https://deng_chenlong:${GITEE_TOKEN}@gitee.com/$REPO.git" \
+              "refs/tags/$TAG:refs/tags/$TAG" \
+              || echo "::warning::Gitee tag push failed; continuing with the release."
+          else
+            git push --force "https://deng_chenlong:${GITEE_TOKEN}@gitee.com/$REPO.git" \
+              "HEAD:refs/tags/$TAG" \
+              || echo "::warning::Gitee tag push failed; continuing with the release."
+          fi
+
+          # 2. Reuse an existing release for this tag, or create one at TAG_SHA.
           RELEASE_ID=$(curl -s --max-time 60 "$API/tags/$TAG" | jq -r '.id // empty')
           if [ -z "$RELEASE_ID" ]; then
             BODY="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/releases/tag/$TAG"
@@ -126,7 +142,7 @@ jobs:
               -d "name=$TAG" \
               -d "body=$BODY" \
               -d "prerelease=$PRE_FLAG" \
-              -d "target_commitish=main" | jq -r '.id // empty')
+              -d "target_commitish=$TAG_SHA" | jq -r '.id // empty')
           fi
           if [ -z "$RELEASE_ID" ]; then
             echo "::warning::Gitee release create failed; skipping Gitee mirror."
@@ -145,12 +161,19 @@ jobs:
               continue
             fi
             echo "Uploading $name to Gitee..."
-            resp=$(curl -s --max-time 180 -X POST "$API/$RELEASE_ID/attach_files" \
-              -F "access_token=$GITEE_TOKEN" \
-              -F "file=@$f" || true)
-            if ! printf '%s' "$resp" | jq -e '.name' > /dev/null 2>&1; then
-              echo "::warning::Gitee upload failed for $name: $resp"
-              continue
+            uploaded=""
+            for attempt in 1 2; do
+              resp=$(curl -s --max-time 180 -X POST "$API/$RELEASE_ID/attach_files" \
+                -F "access_token=$GITEE_TOKEN" \
+                -F "file=@$f" || true)
+              if printf '%s' "$resp" | jq -e '.name' > /dev/null 2>&1; then
+                uploaded=1
+                break
+              fi
+              echo "::warning::Gitee upload attempt $attempt failed for $name"
+            done
+            if [ -z "$uploaded" ]; then
+              echo "::warning::Gitee upload failed for $name after retries: $(printf '%s' "$resp" | head -c 200)"
             fi
           done
-          echo "Gitee mirror for $TAG finished (id=$RELEASE_ID)"
+          echo "Gitee mirror for $TAG finished (id=$RELEASE_ID, target=$TAG_SHA)"

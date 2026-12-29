@@ -49,3 +49,20 @@ jobs:
             echo "::error::Merging upstream/main into fork main conflicts; resolve it locally with 'git merge upstream/main' and push."
             exit 1
           fi
+
+      - name: Mirror main to Gitee
+        # Gitee (deng_chenlong/cc-connect) is the fallback download mirror for
+        # the updater. Its main used to go stale because nothing pushed to it,
+        # which in turn made Gitee releases land on an old commit. Push main
+        # here so the mirror follows the fork; best-effort, never fails sync.
+        continue-on-error: true
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_TOKEN secret not configured; skipping Gitee mirror."
+            exit 0
+          fi
+          git push "https://deng_chenlong:${GITEE_TOKEN}@gitee.com/deng_chenlong/cc-connect.git" \
+            HEAD:refs/heads/main || echo "::warning::Gitee main mirror push failed."
