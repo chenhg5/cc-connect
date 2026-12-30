@@ -1064,6 +1064,7 @@ func main() {
 	var cronSched *core.CronScheduler
 	if cronStore != nil {
 		cronSched = core.NewCronScheduler(cronStore)
+		cronSched.SetMaxConcurrent(cfg.Cron.MaxConcurrent)
 		if cfg.Cron.Silent != nil && *cfg.Cron.Silent {
 			cronSched.SetDefaultSilent(true)
 		}
