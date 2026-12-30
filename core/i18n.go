@@ -247,6 +247,11 @@ const (
 	MsgTelegramTooBigNoDetail      MsgKey = "telegram_attachment_too_big_no_detail"
 	MsgCardRequesterOnly           MsgKey = "card_requester_only"
 	MsgSessionNotFound             MsgKey = "session_not_found"
+	MsgSessionShareUsage           MsgKey = "session_share_usage"
+	MsgSessionShareAudience        MsgKey = "session_share_audience"
+	MsgSessionShareGranted         MsgKey = "session_share_granted"
+	MsgSessionShareRevoked         MsgKey = "session_share_revoked"
+	MsgSessionShareUnavailable     MsgKey = "session_share_unavailable"
 	MsgTargetSessionNotFound       MsgKey = "target_session_not_found"
 	MsgSessionCommandsShared       MsgKey = "session_commands_shared"
 	MsgSessionOwnershipUnknown     MsgKey = "session_ownership_unknown"
@@ -1313,6 +1318,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "無法確認此會話的歸屬。請使用 /new 開始私人會話。",
 		LangJapanese:           "このセッションの所有者を確認できません。/new で個人用セッションを開始してください。",
 		LangSpanish:            "No se puede verificar quién posee esta sesión. Usa /new para iniciar una sesión privada.",
+	},
+	MsgSessionShareUsage: {
+		LangEnglish:            "In the group or topic, send /session-share audience. In your direct chat, select the session and send /session-share grant full-session <audience>. This authorizes the whole session, including later direct turns, for that audience. Use /session-share run <prompt> there and /session-share revoke in direct chat.",
+		LangChinese:            "在群聊或话题中发送 /session-share audience。私聊中选定会话后发送 /session-share grant full-session <受众>，即授权向该受众共享完整会话（包括后续私聊轮次）。在授权位置发送 /session-share run <提示词>，在私聊发送 /session-share revoke 可撤回。",
+		LangTraditionalChinese: "在群組或話題中傳送 /session-share audience。在私聊選定工作階段後傳送 /session-share grant full-session <受眾>，即授權向該受眾分享完整工作階段（包括後續私聊輪次）。在授權位置傳送 /session-share run <提示詞>，在私聊傳送 /session-share revoke 可撤回。",
+		LangJapanese:           "グループまたはトピックで /session-share audience を送信してください。個別チャットでセッションを選び、/session-share grant full-session <共有先> を送信すると、以後の個別チャットを含むセッション全体を共有先に公開できます。共有先で /session-share run <入力>、個別チャットで /session-share revoke を使えます。",
+		LangSpanish:            "Envía /session-share audience en el grupo o tema. En el chat privado, selecciona la sesión y envía /session-share grant full-session <audiencia>. Autorizas compartir toda la sesión, incluidos los turnos privados posteriores. Usa /session-share run <mensaje> allí y /session-share revoke en el chat privado.",
+	},
+	MsgSessionShareAudience: {
+		LangEnglish:            "Audience: %s",
+		LangChinese:            "受众：%s",
+		LangTraditionalChinese: "受眾：%s",
+		LangJapanese:           "共有先：%s",
+		LangSpanish:            "Audiencia: %s",
+	},
+	MsgSessionShareGranted: {
+		LangEnglish:            "Full session %s authorized for %s, including later direct turns. Keep this session selected. Use /session-share revoke here to prevent new group turns.",
+		LangChinese:            "已授权将会话 %s 的完整上下文共享给受众 %s，包括后续私聊轮次。请保持该会话为当前会话。此处发送 /session-share revoke 可阻止新的群聊续接。",
+		LangTraditionalChinese: "已授權將工作階段 %s 的完整上下文分享給受眾 %s，包括後續私聊輪次。請保持該工作階段為目前選取的工作階段。此處傳送 /session-share revoke 可阻止新的群組續接。",
+		LangJapanese:           "セッション %s 全体（以後の個別チャットを含む）を %s への共有対象に設定しました。セッションは選択したままにしてください。ここで /session-share revoke を送信すると、新しい共有ターンを停止できます。",
+		LangSpanish:            "Has autorizado la sesión completa %s para %s, incluidos los turnos privados posteriores. Mantén esta sesión seleccionada. Usa /session-share revoke aquí para impedir nuevos turnos del grupo.",
+	},
+	MsgSessionShareRevoked: {
+		LangEnglish:            "Session sharing is off.",
+		LangChinese:            "会话共享已关闭。",
+		LangTraditionalChinese: "工作階段分享已關閉。",
+		LangJapanese:           "セッション共有は無効です。",
+		LangSpanish:            "Se desactivó la opción de compartir la sesión.",
+	},
+	MsgSessionShareUnavailable: {
+		LangEnglish:            "The authorized session is unavailable here. Check the selected session and audience in your direct chat.",
+		LangChinese:            "此处无法续接已授权会话。请在私聊中核对选定会话和受众。",
+		LangTraditionalChinese: "此處無法續接已授權的工作階段。請在私聊中核對選取的工作階段和受眾。",
+		LangJapanese:           "ここでは共有セッションを利用できません。個別チャットで選択中のセッションと共有先を確認してください。",
+		LangSpanish:            "La sesión autorizada no está disponible aquí. Revisa la sesión seleccionada y la audiencia en el chat privado.",
 	},
 	MsgTargetSessionNotFound: {
 		LangEnglish:            "⚠️ The selected session no longer exists. Refresh the session list and pick another one.",

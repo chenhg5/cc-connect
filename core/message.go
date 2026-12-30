@@ -451,6 +451,7 @@ type Message struct {
 	// SessionKey instead of the active one (set by the web chat when the user
 	// picked another session). The active session is left unchanged.
 	TargetSessionID string
+	shareTranscript string // exact resume target authorized for a group turn
 	// IsPermissionResponse is set by inline-button / card-action paths in
 	// platforms when a synthesized message is forwarded as a permission
 	// decision (e.g. Telegram handleCallbackQuery for perm:allow/deny,

@@ -4116,3 +4116,157 @@ func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
 		waitForReply(t, p, "second decision: deny")
 	})
 }
+
+type sessionShareCUJPlatform struct{ stubPlatformEngine }
+
+func (*sessionShareCUJPlatform) SessionIsShared(string) bool { return false }
+func (*sessionShareCUJPlatform) SessionActorAllowed(key, actor string) bool {
+	return strings.HasSuffix(key, ":"+actor)
+}
+func (*sessionShareCUJPlatform) SessionShareScope(msg *Message) (SessionShareScope, bool) {
+	scope, ok := msg.ReplyCtx.(SessionShareScope)
+	return scope, ok
+}
+func (p *sessionShareCUJPlatform) Reply(ctx context.Context, route any, text string) error {
+	if scope, ok := route.(SessionShareScope); ok {
+		route = scope.ReplyCtx
+	}
+	return p.stubPlatformEngine.Reply(ctx, nil, fmt.Sprintf("%s: %s", route, text))
+}
+func (p *sessionShareCUJPlatform) Send(ctx context.Context, route any, text string) error {
+	return p.Reply(ctx, route, text)
+}
+
+type sessionShareCUJAgent struct {
+	webTargetAgent
+	sent chan *sessionShareCUJTurn
+}
+
+type sessionShareCUJTurn struct {
+	*resultAgentSession
+	id     string
+	agent  *sessionShareCUJAgent
+	prompt string
+}
+
+func (a *sessionShareCUJAgent) StartSession(_ context.Context, id string) (AgentSession, error) {
+	if id == "" {
+		id = "group-transcript"
+	}
+	return &sessionShareCUJTurn{resultAgentSession: newResultAgentSession(""), id: id, agent: a}, nil
+}
+func (s *sessionShareCUJTurn) CurrentSessionID() string { return s.id }
+func (s *sessionShareCUJTurn) Send(prompt, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	s.prompt = prompt
+	s.agent.sent <- s
+	return nil
+}
+
+func TestCUJ_B18_AuthorizedGroupSession(t *testing.T) {
+	p := &sessionShareCUJPlatform{stubPlatformEngine{n: "test"}}
+	a := &sessionShareCUJAgent{sent: make(chan *sessionShareCUJTurn, 10)}
+	e := NewEngine("test", a, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	const directKey = "test:direct:owner"
+	e.sessions.NewSession(directKey, "previous").SetAgentSessionID("previous-transcript", a.Name())
+	selected := e.sessions.NewSession(directKey, "selected")
+	selected.SetAgentSessionID("selected-transcript", a.Name())
+	var sentAtMs int64
+	dmAt := func(text string, timestamp int64) {
+		e.ReceiveMessage(p, &Message{SessionKey: directKey, UserID: "owner", Content: text,
+			ReplyCtx: SessionShareScope{Direct: true, ReplyCtx: "direct", SentAtMs: timestamp}})
+	}
+	dm := func(text string) {
+		sentAtMs++
+		dmAt(text, sentAtMs)
+	}
+	group := func(user, audience, text string) {
+		sentAtMs++
+		e.ReceiveMessage(p, &Message{SessionKey: "test:group:" + user, UserID: user, Content: text,
+			ReplyCtx: SessionShareScope{Audience: audience, ReplyCtx: audience, SentAtMs: sentAtMs}})
+	}
+	waitReply := func(expected string) {
+		t.Helper()
+		waitAsyncInput(t, func() bool { return strings.Contains(strings.Join(p.getSent(), "\n"), expected) })
+		p.clearSent()
+	}
+	waitTurn := func(id, prompt string) *sessionShareCUJTurn {
+		t.Helper()
+		select {
+		case turn := <-a.sent:
+			if turn.id != id || !strings.Contains(turn.prompt, prompt) {
+				t.Fatalf("turn = (%q, %q), want (%q, %q)", turn.id, turn.prompt, id, prompt)
+			}
+			return turn
+		case <-time.After(3 * time.Second):
+			t.Fatal("agent never received turn")
+			return nil
+		}
+	}
+	finish := func(turn *sessionShareCUJTurn, text string) {
+		t.Helper()
+		turn.events <- Event{Type: EventResult, Content: text, Done: true}
+	}
+
+	const topic = "group:topic:root"
+	unavailable := e.i18n.T(MsgSessionShareUnavailable)
+	busy := e.i18n.T(MsgPreviousProcessing)
+	group("owner", topic, "/session-share run before grant")
+	waitReply(topic + ": " + unavailable)
+	group("owner", topic, "ordinary group prompt")
+	finish(waitTurn("group-transcript", "ordinary group prompt"), "independent reply")
+	waitReply(topic + ": independent reply")
+	group("owner", topic, "/session-share audience")
+	waitReply(topic + ": Audience: " + topic)
+
+	dm("/session-share grant " + topic)
+	waitReply("direct: In the group or topic")
+	dm("/session-share grant full-session " + topic)
+	waitReply("direct: Full session " + selected.ID + " authorized for " + topic)
+	group("other", topic, "/session-share run different actor")
+	waitReply(topic + ": " + unavailable)
+	group("owner", "group", "/session-share run main channel")
+	waitReply("group: " + unavailable)
+	group("owner", "group:topic:sibling", "/session-share run different topic")
+	waitReply("group:topic:sibling: " + unavailable)
+
+	dm("private first")
+	private := waitTurn("selected-transcript", "private first")
+	group("owner", topic, "/session-share run while private is busy")
+	waitReply(topic + ": " + busy)
+	finish(private, "private result")
+	waitReply("direct: private result")
+	waitAsyncInput(t, func() bool { return !selected.Busy() })
+
+	group("owner", topic, "/session-share run continue selected")
+	shared := waitTurn("selected-transcript", "continue selected")
+	dm("private while group is busy")
+	waitReply("direct: " + busy)
+	group("owner", topic, "/session-share run while group is busy")
+	waitReply(topic + ": " + busy)
+	dm("/session-share revoke")
+	waitReply("direct: Session sharing is off.")
+	dmAt("/session-share grant full-session "+topic, sentAtMs-1)
+	waitReply("direct: " + unavailable)
+	group("owner", topic, "/session-share run after revoke")
+	waitReply(topic + ": " + unavailable)
+	finish(shared, "shared result")
+	waitReply(topic + ": shared result")
+	waitAsyncInput(t, func() bool { return !selected.Busy() })
+
+	group("owner", topic, "ordinary group prompt after revoke")
+	finish(waitTurn("group-transcript", "ordinary group prompt after revoke"), "still independent")
+	waitReply(topic + ": still independent")
+	dm("private after revoke")
+	finish(waitTurn("selected-transcript", "private after revoke"), "same original session")
+	waitReply("direct: same original session")
+	history := fmt.Sprint(selected.GetHistory(20))
+	if !strings.Contains(history, "private result") || !strings.Contains(history, "shared result") ||
+		strings.Contains(history, "while group is busy") || strings.Contains(history, "ordinary group prompt") {
+		t.Fatalf("unexpected original history after revocation: %s", history)
+	}
+}

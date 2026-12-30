@@ -116,6 +116,12 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		state.mu.Unlock()
 		return content, callback
 	}
+	sharedTurn := state.sharedSessionTurn
+	if sharedTurn {
+		copy := *msg
+		copy.ReplyCtx = state.replyCtx
+		msg = &copy
+	}
 	if !promptActorAllowed(p, pending.actorID, msg.UserID) {
 		state.mu.Unlock()
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
@@ -189,6 +195,15 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	if sender, ok := agentSession.(UserInputSteerer); ok {
 		steered, err = sender.SteerUserInput(prompt)
 	}
+	if sharedTurn && !steered && err == nil {
+		// A one-shot shared turn can only accept an in-flight answer.
+		// Never dispatch its question text as a new native group prompt.
+		state.mu.Lock()
+		pending.responding = false
+		state.mu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionShareUnavailable))
+		return content, true
+	}
 	redispatch := !steered && otherLane
 	if err == nil && redispatch {
 		if !e.canResumeBackgroundInput(sessions, answerLaneKey) {
@@ -215,7 +230,10 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
 	}
 	if steered {
-		session := sessions.GetOrCreateActive(answerLaneKey)
+		session := ownerSession
+		if !sharedTurn {
+			session = sessions.GetOrCreateActive(answerLaneKey)
+		}
 		// A steered reply joins the running turn; /retry cannot replay it.
 		session.ClearAgentPrompt()
 		session.AddHistoryWithMsgID("user", prompt, msg.MessageID)
