@@ -27,7 +27,31 @@ import (
 //
 // In "auto" mode, permission requests are auto-approved internally
 // (avoiding --dangerously-skip-permissions which fails under root).
+type trackedClaudeSubagent struct {
+	id               string
+	taskID           string
+	background       bool
+	finished         bool
+	hasForwardedStep bool
+	lastProgressKey  string
+}
+
 type claudeSession struct {
+	// subagents maps each canonical subagent id to its tracked lifecycle state.
+	// Read loop only. Entries intentionally live until the session ends so a
+	// later task_started for the same ID is recognized as a wake, not a new
+	// subagent.
+	subagents map[string]*trackedClaudeSubagent
+	// subagentAlias maps task_id, secondary tool_use_id (on resume), and
+	// agent_id to the canonical subagent id. Read loop only.
+	subagentAlias map[string]string
+	// streamTaskIDs records task_ids already tracked via stream-json so the
+	// dynamic workflow transcript watcher does not duplicate them.
+	streamTaskMu  sync.Mutex
+	streamTaskIDs map[string]struct{}
+	wfCancel      context.CancelFunc
+	wfSubagents   *claudeWorkflowSubagents
+
 	quotaReset       int64 // read-loop only; consumed by a terminal result
 	quotaCredits     bool
 	cmd              *exec.Cmd
@@ -581,6 +605,16 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 	cs.setPermissionMode(mode)
 	cs.sessionID.Store(sessionID)
 	cs.alive.Store(true)
+	resumed := sessionID != "" && sessionID != core.ContinueSession
+	wfCtx, wfCancel := context.WithCancel(sessionCtx)
+	cs.wfCancel = wfCancel
+	cs.wfSubagents = newClaudeWorkflowSubagents(wfCtx, cs.transcriptPath, cs.isStreamTrackedTask, resumed, func(ev core.Event) {
+		select {
+		case cs.events <- ev:
+		case <-wfCtx.Done():
+		case <-sessionCtx.Done():
+		}
+	})
 
 	go cs.readLoop(stdout, &stderrBuf)
 	cs.requestAppliedSettings()
@@ -657,6 +691,12 @@ func (cs *claudeSession) finishReadLoop(waitErrCh <-chan error, stderrBuf *bytes
 			}
 		}
 	}
+	if cs.wfCancel != nil {
+		cs.wfCancel()
+	}
+	if cs.wfSubagents != nil {
+		cs.wfSubagents.close()
+	}
 	close(cs.events)
 	close(cs.done)
 }
@@ -696,6 +736,37 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 
 	eventType, _ := raw["type"].(string)
 	slog.Debug("claudeSession: event", "type", eventType)
+
+	// With CLAUDE_CODE_FORWARD_SUBAGENT_TEXT set, Claude Code also streams the
+	// messages of its subagents, tagged with the Agent tool call they belong
+	// to. They are progress, not the answer: see handleSubagent.
+	if eventType == "assistant" || eventType == "user" {
+		if parent, _ := raw["parent_tool_use_id"].(string); parent != "" {
+			canonicalID, entry := cs.resolveSubagentID(parent)
+			if canonicalID == "" {
+				canonicalID = parent
+			}
+			if entry != nil {
+				entry.hasForwardedStep = true
+			}
+			cs.handleSubagent(eventType, canonicalID, raw)
+			return
+		}
+		if agentID := firstNonEmptyStr(raw, "agent_id", "agentId"); agentID != "" {
+			if canonicalID, entry := cs.resolveSubagentID(agentID); entry != nil {
+				entry.hasForwardedStep = true
+				cs.handleSubagent(eventType, canonicalID, raw)
+				return
+			}
+		}
+		// Sidechain frames without a parent_tool_use_id must stay out of the main
+		// turn so they neither leak into EventText/EventToolUse nor overwrite
+		// lastUsage.
+		if isSidechain, _ := raw["isSidechain"].(bool); isSidechain {
+			slog.Debug("claudeSession: suppressing sidechain event", "type", eventType)
+			return
+		}
+	}
 
 	switch eventType {
 	case "rate_limit_event":
@@ -773,6 +844,9 @@ func resultSubtype(raw map[string]any) string {
 }
 
 func (cs *claudeSession) handleSystem(raw map[string]any) {
+	if subtype, _ := raw["subtype"].(string); strings.HasPrefix(subtype, "task_") {
+		cs.handleTask(subtype, raw)
+	}
 	if model, ok := raw["model"].(string); ok && model != "" {
 		cs.updateActiveModel(model)
 	}
@@ -788,6 +862,9 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 	}
 	if sid, ok := raw["session_id"].(string); ok && sid != "" {
 		cs.sessionID.Store(sid)
+		if cs.wfSubagents != nil {
+			cs.wfSubagents.pollSoon()
+		}
 		evt := core.Event{Type: core.EventText, SessionID: sid}
 		select {
 		case cs.events <- evt:
@@ -1213,6 +1290,340 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 	}
 }
 
+// handleSubagent turns a subagent's text, thinking and tool calls into
+// EventSubagent steps. The engine shows each subagent on its own card, apart
+// from the turn: none of it may become EventText (it would be spliced into
+// the reply), its usage is the subagent's own context window and must not
+// drive the ctx indicator, and its prompt and tool results stay out (the
+// prompt arrives with task_started; Claude Code's tool results carry no tool
+// name to pair them with the right step).
+func (cs *claudeSession) handleSubagent(eventType, parent string, raw map[string]any) {
+	if eventType != "assistant" {
+		return
+	}
+	msg, ok := raw["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	contentArr, ok := msg["content"].([]any)
+	if !ok {
+		return
+	}
+	for _, contentItem := range contentArr {
+		item, ok := contentItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		var step core.ProgressCardEntry
+		switch contentType, _ := item["type"].(string); contentType {
+		case "tool_use":
+			toolName, _ := item["name"].(string)
+			if toolName == "" {
+				continue
+			}
+			step = core.ProgressCardEntry{Kind: core.ProgressEntryToolUse, Tool: toolName, Text: summarizeInput(toolName, item["input"])}
+		case "thinking":
+			thinking, _ := item["thinking"].(string)
+			if strings.TrimSpace(thinking) == "" {
+				continue
+			}
+			step = core.ProgressCardEntry{Kind: core.ProgressEntryThinking, Text: thinking}
+		case "text":
+			text, _ := item["text"].(string)
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			step = core.ProgressCardEntry{Kind: core.ProgressEntryInfo, Text: text}
+		default:
+			continue
+		}
+		if !cs.emitSubagent(core.SubagentEvent{ID: parent, Phase: core.SubagentStep, Step: step}) {
+			return
+		}
+	}
+}
+
+func firstNonEmptyStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func isSubagentTaskType(kind string) bool {
+	switch kind {
+	case "local_agent", "remote_agent", "in_process_teammate", "local_workflow", "workflow":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "done", "failed", "error", "killed", "cancelled", "canceled", "stopped", "timeout", "timed_out":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeTaskStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "done":
+		return "completed"
+	case "cancelled", "canceled":
+		return "cancelled"
+	case "killed", "stopped":
+		return "killed"
+	case "timeout", "timed_out":
+		return "timeout"
+	default:
+		return "failed"
+	}
+}
+
+func (cs *claudeSession) recordStreamTaskID(taskID string) {
+	if taskID == "" {
+		return
+	}
+	cs.streamTaskMu.Lock()
+	if cs.streamTaskIDs == nil {
+		cs.streamTaskIDs = make(map[string]struct{})
+	}
+	cs.streamTaskIDs[taskID] = struct{}{}
+	cs.streamTaskMu.Unlock()
+}
+
+func (cs *claudeSession) isStreamTrackedTask(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	cs.streamTaskMu.Lock()
+	_, ok := cs.streamTaskIDs[taskID]
+	cs.streamTaskMu.Unlock()
+	return ok
+}
+
+func (cs *claudeSession) resolveSubagentID(candidates ...string) (string, *trackedClaudeSubagent) {
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if entry, ok := cs.subagents[c]; ok && entry != nil {
+			return entry.id, entry
+		}
+		if canonical, ok := cs.subagentAlias[c]; ok {
+			if entry, ok := cs.subagents[canonical]; ok && entry != nil {
+				return entry.id, entry
+			}
+		}
+	}
+	return "", nil
+}
+
+func (cs *claudeSession) ensureSubagentAliasLocked(alias, canonical string) {
+	if alias == "" || canonical == "" {
+		return
+	}
+	if cs.subagentAlias == nil {
+		cs.subagentAlias = make(map[string]string)
+	}
+	cs.subagentAlias[alias] = canonical
+}
+
+// handleTask follows the life of Claude Code subagents through task events
+// (local_agent, remote_agent, in_process_teammate, local_workflow, workflow;
+// background shells, monitors, and cron tasks are left alone).
+func (cs *claudeSession) handleTask(subtype string, raw map[string]any) {
+	toolUseID, _ := raw["tool_use_id"].(string)
+	taskID, _ := raw["task_id"].(string)
+	switch subtype {
+	case "task_started":
+		kind, _ := raw["task_type"].(string)
+		if !isSubagentTaskType(kind) {
+			return
+		}
+		var id string
+		var entry *trackedClaudeSubagent
+		if taskID != "" {
+			id, entry = cs.resolveSubagentID(taskID)
+		}
+		if id == "" && toolUseID != "" {
+			id = toolUseID
+		} else if id == "" && taskID != "" {
+			id = taskID
+		}
+		if id == "" {
+			return
+		}
+		if cs.subagents == nil {
+			cs.subagents = make(map[string]*trackedClaudeSubagent)
+		}
+		woken := entry != nil
+		if entry == nil {
+			entry = cs.subagents[id]
+			woken = entry != nil
+		}
+		background, hasBg := raw["is_backgrounded"].(bool)
+		if !hasBg && (kind == "in_process_teammate" || kind == "remote_agent") {
+			background = true
+		}
+		if entry == nil {
+			entry = &trackedClaudeSubagent{id: id, taskID: taskID, background: background}
+			cs.subagents[id] = entry
+		} else {
+			if taskID != "" && entry.taskID == "" {
+				entry.taskID = taskID
+			}
+			entry.background = entry.background || background
+			entry.finished = false
+		}
+		cs.ensureSubagentAliasLocked(id, id)
+		if taskID != "" {
+			cs.ensureSubagentAliasLocked(taskID, id)
+			cs.recordStreamTaskID(taskID)
+		}
+		if toolUseID != "" {
+			cs.ensureSubagentAliasLocked(toolUseID, id)
+		}
+		ev := core.SubagentEvent{ID: id, Phase: core.SubagentStarted, Background: entry.background}
+		ev.Title = firstNonEmptyStr(raw, "description", "name", "agent_name")
+		ev.Kind = firstNonEmptyStr(raw, "subagent_type")
+		if ev.Kind == "" && kind != "local_agent" {
+			if kind == "in_process_teammate" {
+				ev.Kind = "teammate"
+			} else {
+				ev.Kind = kind
+			}
+		}
+		if !woken {
+			// A woken subagent's prompt is the notification that woke it.
+			ev.Prompt, _ = raw["prompt"].(string)
+		}
+		if cs.wfSubagents != nil {
+			cs.wfSubagents.pollSoon()
+		}
+		cs.emitSubagent(ev)
+	case "task_progress":
+		id, entry := cs.resolveSubagentID(toolUseID, taskID)
+		if entry == nil || entry.finished {
+			return
+		}
+		lastTool := firstNonEmptyStr(raw, "last_tool_name")
+		desc := firstNonEmptyStr(raw, "description")
+		summary := firstNonEmptyStr(raw, "summary")
+		if entry.hasForwardedStep {
+			if summary == "" {
+				return
+			}
+			key := "summary:" + summary
+			if key == entry.lastProgressKey {
+				return
+			}
+			entry.lastProgressKey = key
+			cs.emitSubagent(core.SubagentEvent{
+				ID:    id,
+				Phase: core.SubagentStep,
+				Step:  core.ProgressCardEntry{Kind: core.ProgressEntryInfo, Text: summary},
+			})
+			return
+		}
+		key := lastTool + "\x00" + summary + "\x00" + desc
+		if key == "\x00\x00" || key == entry.lastProgressKey {
+			return
+		}
+		entry.lastProgressKey = key
+		text := summary
+		if text == "" {
+			text = desc
+		}
+		if lastTool != "" {
+			cs.emitSubagent(core.SubagentEvent{
+				ID:    id,
+				Phase: core.SubagentStep,
+				Step:  core.ProgressCardEntry{Kind: core.ProgressEntryToolUse, Tool: lastTool, Text: text},
+			})
+			return
+		}
+		if text != "" {
+			cs.emitSubagent(core.SubagentEvent{
+				ID:    id,
+				Phase: core.SubagentStep,
+				Step:  core.ProgressCardEntry{Kind: core.ProgressEntryInfo, Text: text},
+			})
+		}
+	case "task_updated":
+		id, entry := cs.resolveSubagentID(toolUseID, taskID)
+		if entry == nil {
+			return
+		}
+		status := strings.ToLower(firstNonEmptyStr(raw, "status"))
+		if (status == "running" || status == "in_progress") && entry.finished {
+			entry.finished = false
+			cs.emitSubagent(core.SubagentEvent{
+				ID:         id,
+				Phase:      core.SubagentStarted,
+				Background: entry.background,
+				Title:      firstNonEmptyStr(raw, "description"),
+			})
+		} else if isTerminalTaskStatus(status) && !entry.finished {
+			entry.finished = true
+			cs.emitSubagent(core.SubagentEvent{
+				ID:      id,
+				Phase:   core.SubagentFinished,
+				Status:  normalizeTaskStatus(status),
+				Summary: firstNonEmptyStr(raw, "summary", "error"),
+			})
+		}
+	case "task_notification":
+		id, entry := cs.resolveSubagentID(toolUseID, taskID)
+		if entry == nil {
+			return
+		}
+		entry.finished = true
+		ev := core.SubagentEvent{ID: id, Phase: core.SubagentFinished}
+		ev.Status, _ = raw["status"].(string)
+		ev.Summary, _ = raw["summary"].(string)
+		cs.emitSubagent(ev)
+	}
+}
+
+// finishForegroundSubagent closes a foreground subagent's card when the
+// Agent tool call returns, in case no task_notification reports it. The
+// tool result of a background subagent only says it was launched.
+func (cs *claudeSession) finishForegroundSubagent(item map[string]any, isError bool) {
+	rawID, _ := item["tool_use_id"].(string)
+	id, entry := cs.resolveSubagentID(rawID)
+	if entry == nil || entry.background || entry.finished {
+		return
+	}
+	entry.finished = true
+	status := "completed"
+	if isError {
+		status = "failed"
+	}
+	cs.emitSubagent(core.SubagentEvent{ID: id, Phase: core.SubagentFinished, Status: status})
+}
+
+func (cs *claudeSession) emitSubagent(ev core.SubagentEvent) bool {
+	evt := core.Event{
+		Type:     core.EventSubagent,
+		Subagent: &ev,
+		Metadata: map[string]any{core.MetaParentToolUseID: ev.ID},
+	}
+	select {
+	case cs.events <- evt:
+		return true
+	case <-cs.ctx.Done():
+		return false
+	}
+}
+
 func (cs *claudeSession) handleUser(raw map[string]any) {
 	msg, ok := raw["message"].(map[string]any)
 	if !ok {
@@ -1242,6 +1653,7 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 		}
 		if contentType == "tool_result" {
 			isError, _ := item["is_error"].(bool)
+			cs.finishForegroundSubagent(item, isError)
 			var result string
 			switch c := item["content"].(type) {
 			case string:
@@ -1444,6 +1856,10 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		}
 	}
 	cs.usageMu.Unlock()
+
+	if !isCompaction && cs.wfSubagents != nil {
+		cs.wfSubagents.syncNow()
+	}
 
 	evt := core.Event{
 		Type:                     core.EventResult,

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -1687,3 +1688,253 @@ func TestHandleControlRequest_HookAskSurvivesBypass(t *testing.T) {
 type testPermissionWriter struct{ io.Writer }
 
 func (testPermissionWriter) Close() error { return nil }
+
+// TestHandleSubagentMessagesAreProgressNotAnswer feeds the stream Claude Code
+// 2.1.280 emits with CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1 for a background
+// subagent: task_started, its messages tagged with the Agent tool call's id
+// (some arriving after the main turn's result), and task_notification. They
+// must all become EventSubagent for that id, the reply must be the main
+// agent's text alone, and the subagent's usage must not drive ctx.
+func TestHandleSubagentMessagesAreProgressNotAnswer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cs := &claudeSession{
+		events: make(chan core.Event, 32),
+		ctx:    ctx,
+	}
+	cs.alive.Store(true)
+
+	const id = "toolu_01Jyy9tzpuhsWXACspyZYxcc"
+	const parent = `"parent_tool_use_id":"` + id + `","session_id":"s"`
+	for _, line := range []string{
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"` + id + `","name":"Agent","input":{"description":"Background loop task","subagent_type":"general-purpose","prompt":"Run the loop","run_in_background":true}}]},"parent_tool_use_id":null,"session_id":"s"}`,
+		`{"type":"system","subtype":"task_started","task_id":"a1536c58b60c0ef78","tool_use_id":"` + id + `","description":"Background loop task","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the loop","session_id":"s"}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"parent_tool_use_id":null,"session_id":"s"}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"LAUNCHED"}]},"parent_tool_use_id":null,"session_id":"s"}`,
+		`{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"LAUNCHED","session_id":"s","usage":{"input_tokens":10,"output_tokens":5}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Run the loop"}]},` + parent + `}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Loop it.","signature":"x"}]},` + parent + `}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_sub","name":"Bash","input":{"command":"for i in 1 2 3 4; do echo BG-STEP-$i; sleep 8; done"}}]},` + parent + `}`,
+		`{"type":"system","subtype":"task_started","task_id":"bsxyw0fk0","owned_by_subagent":true,"tool_use_id":"toolu_sub","description":"Run background task","is_backgrounded":true,"task_type":"local_bash","session_id":"s"}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sub","content":"Command running in background"}]},` + parent + `}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"BG-FINAL"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":17722,"cache_read_input_tokens":0,"output_tokens":5}},` + parent + `}`,
+		`{"type":"system","subtype":"task_notification","task_id":"bsxyw0fk0","tool_use_id":"toolu_sub","status":"completed","summary":"Background command completed","session_id":"s"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"a1536c58b60c0ef78","tool_use_id":"` + id + `","status":"completed","summary":"BG-FINAL","session_id":"s"}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Result: BG-FINAL"}]},"parent_tool_use_id":null,"session_id":"s"}`,
+	} {
+		cs.handleReadLoopLine(line)
+	}
+
+	var got []string
+	for len(cs.events) > 0 {
+		evt := <-cs.events
+		switch evt.Type {
+		case core.EventSubagent:
+			sub := evt.Subagent
+			if sub.ID != id || evt.Metadata[core.MetaParentToolUseID] != id {
+				t.Errorf("subagent event for %q (tag %v), want %q", sub.ID, evt.Metadata[core.MetaParentToolUseID], id)
+			}
+			switch sub.Phase {
+			case core.SubagentStarted:
+				got = append(got, fmt.Sprintf("started:%s/%s bg=%t prompt=%s", sub.Kind, sub.Title, sub.Background, sub.Prompt))
+			case core.SubagentStep:
+				got = append(got, "step:"+string(sub.Step.Kind)+":"+sub.Step.Tool+":"+sub.Step.Text)
+			case core.SubagentFinished:
+				got = append(got, "finished:"+sub.Status+":"+sub.Summary)
+			}
+		case core.EventToolUse:
+			got = append(got, "tool_use:"+evt.ToolName)
+		case core.EventToolResult:
+			got = append(got, "tool_result:"+evt.ToolResult)
+		case core.EventText:
+			if evt.Content != "" {
+				got = append(got, "text:"+evt.Content)
+			}
+		case core.EventResult:
+			got = append(got, "result:"+evt.Content)
+		default:
+			got = append(got, string(evt.Type)+":"+evt.Content)
+		}
+	}
+	want := []string{
+		"tool_use:Agent",
+		"started:general-purpose/Background loop task bg=true prompt=Run the loop",
+		"tool_result:Async agent launched successfully.",
+		"text:LAUNCHED",
+		"result:LAUNCHED",
+		"step:thinking::Loop it.",
+		// Tool input stays structured, like the main agent's (renderers format it).
+		`step:tool_use:Bash:{"command":"for i in 1 2 3 4; do echo BG-STEP-$i; sleep 8; done"}`,
+		"step:info::BG-FINAL",
+		"finished:completed:BG-FINAL",
+		"text:Result: BG-FINAL",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("events =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if cs.lastUsage != nil {
+		t.Fatalf("lastUsage = %#v, want nil: subagent usage must not drive ctx", cs.lastUsage)
+	}
+}
+
+// TestForegroundSubagentClosesOnItsToolResult covers a subagent the main
+// agent waits for: when the Agent tool call returns, its card closes even
+// without a task_notification, and a woken subagent's task_started does not
+// repeat the notification it was woken by as its task.
+func TestForegroundSubagentClosesOnItsToolResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 16), ctx: ctx}
+	cs.alive.Store(true)
+
+	for _, line := range []string{
+		`{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_fg","description":"Simple math","subagent_type":"general-purpose","is_backgrounded":false,"task_type":"local_agent","prompt":"2+3?","session_id":"s"}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fg","is_error":true,"content":"boom"}]},"parent_tool_use_id":null,"session_id":"s"}`,
+		`{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_fg","description":"Simple math","subagent_type":"general-purpose","is_backgrounded":false,"task_type":"local_agent","prompt":"<task-notification>...</task-notification>","session_id":"s"}`,
+	} {
+		cs.handleReadLoopLine(line)
+	}
+	var got []string
+	for len(cs.events) > 0 {
+		evt := <-cs.events
+		if evt.Type != core.EventSubagent {
+			continue
+		}
+		got = append(got, string(evt.Subagent.Phase)+":"+evt.Subagent.Status+":"+evt.Subagent.Prompt)
+	}
+	want := []string{"started::2+3?", "finished:failed:", "started::"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("subagent events = %q, want %q", got, want)
+	}
+}
+
+// TestHandleSidechainWithoutParentIsSuppressed ensures an assistant or user
+// frame marked isSidechain=true without parent_tool_use_id cannot leak into
+// foreground reply/progress events or overwrite the main session's lastUsage.
+func TestHandleSidechainWithoutParentIsSuppressed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cs := &claudeSession{events: make(chan core.Event, 16), ctx: ctx}
+	cs.alive.Store(true)
+
+	cs.handleReadLoopLine(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"FG-ANSWER"}],"usage":{"input_tokens":120,"cache_creation_input_tokens":30,"cache_read_input_tokens":50,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"s"}`)
+
+	if len(cs.events) != 1 {
+		t.Fatalf("foreground event count = %d, want 1", len(cs.events))
+	}
+	evt := <-cs.events
+	if evt.Type != core.EventText || evt.Content != "FG-ANSWER" {
+		t.Fatalf("foreground event = %#v, want EventText FG-ANSWER", evt)
+	}
+	wantUsage := cs.GetContextUsage()
+	if wantUsage == nil || wantUsage.UsedTokens != 200 {
+		t.Fatalf("precondition lastUsage = %+v, want UsedTokens=200", wantUsage)
+	}
+
+	// Sidechain assistant & user frames without parent_tool_use_id must be suppressed.
+	cs.handleReadLoopLine(`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"sidechain thought"},{"type":"tool_use","id":"toolu_sc","name":"Bash","input":{"command":"pwd"}},{"type":"text","text":"SIDECHAIN-TEXT"}],"usage":{"input_tokens":9999,"cache_creation_input_tokens":1000,"cache_read_input_tokens":2000,"output_tokens":9}},"session_id":"s"}`)
+	cs.handleReadLoopLine(`{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sc","content":"sidechain output"}]},"parent_tool_use_id":null,"session_id":"s"}`)
+
+	if len(cs.events) != 0 {
+		var leaked []core.Event
+		for len(cs.events) > 0 {
+			leaked = append(leaked, <-cs.events)
+		}
+		t.Fatalf("sidechain without parent leaked events: %+v", leaked)
+	}
+
+	gotUsage := cs.GetContextUsage()
+	if gotUsage == nil || *gotUsage != *wantUsage {
+		t.Fatalf("lastUsage changed after sidechain frame: got %+v, want %+v", gotUsage, wantUsage)
+	}
+
+	// Parent-tagged sidechain messages still route as subagent progress without
+	// affecting foreground text or lastUsage.
+	cs.handleReadLoopLine(`{"type":"assistant","isSidechain":true,"parent_tool_use_id":"toolu_parent","message":{"role":"assistant","content":[{"type":"text","text":"SUBAGENT-PROGRESS"}],"usage":{"input_tokens":5000,"output_tokens":3}},"session_id":"s"}`)
+	if len(cs.events) != 1 {
+		t.Fatalf("parent-tagged sidechain event count = %d, want 1", len(cs.events))
+	}
+	subEvt := <-cs.events
+	if subEvt.Type != core.EventSubagent || subEvt.Subagent == nil || subEvt.Subagent.ID != "toolu_parent" || subEvt.Subagent.Step.Text != "SUBAGENT-PROGRESS" {
+		t.Fatalf("parent-tagged sidechain event = %#v, want EventSubagent for toolu_parent", subEvt)
+	}
+	gotUsage = cs.GetContextUsage()
+	if gotUsage == nil || *gotUsage != *wantUsage {
+		t.Fatalf("lastUsage changed after parent-tagged sidechain frame: got %+v, want %+v", gotUsage, wantUsage)
+	}
+}
+
+func TestHandleSubagentExtendedTaskTypesAndCorrelation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 64), ctx: ctx}
+	cs.alive.Store(true)
+
+	for _, line := range []string{
+		`{"type":"system","subtype":"task_started","task_id":"bash1","task_type":"local_bash","description":"sleep 5","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"mon1","task_type":"monitor","description":"watch","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"rbash1","task_type":"remote_bash","description":"remote build","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"cron1","task_type":"cron","description":"nightly","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"tm-1","task_type":"in_process_teammate","name":"reviewer","prompt":"Review the patch"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","last_tool_name":"Read","description":"Reading session.go"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","last_tool_name":"Read","description":"Reading session.go"}`,
+		`{"type":"assistant","agent_id":"tm-1","message":{"role":"assistant","content":[{"type":"text","text":"Looks solid"}]},"session_id":"s"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","last_tool_name":"Grep","description":"Grepping tests"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","summary":"Verified 2 files"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"tm-1","status":"completed","summary":"LGTM"}`,
+		`{"type":"system","subtype":"task_started","task_id":"ra-1","tool_use_id":"toolu_ra_1","task_type":"remote_agent","description":"Remote runner","prompt":"Run suite"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"ra-1","status":"completed","summary":"first pass"}`,
+		`{"type":"system","subtype":"task_started","task_id":"ra-1","tool_use_id":"toolu_ra_2","task_type":"remote_agent","description":"Remote runner","prompt":"Re-run"}`,
+		`{"type":"assistant","parent_tool_use_id":"toolu_ra_2","message":{"role":"assistant","content":[{"type":"text","text":"rerunning"}]},"session_id":"s"}`,
+		`{"type":"system","subtype":"task_updated","task_id":"ra-1","status":"failed","error":"timeout"}`,
+		`{"type":"system","subtype":"task_updated","task_id":"ra-1","status":"running","description":"Remote runner resumed"}`,
+		`{"type":"system","subtype":"task_updated","task_id":"ra-1","status":"cancelled"}`,
+		`{"type":"system","subtype":"task_started","task_id":"wf-t1","task_type":"local_workflow","description":"wf step"}`,
+		`{"type":"system","subtype":"task_started","task_id":"wf-t2","task_type":"workflow","description":"wf outer"}`,
+		`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"LEAK_TEXT"},{"type":"tool_use","id":"leak_tool","name":"Bash","input":{"command":"echo leak"}}],"usage":{"input_tokens":500,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"output_tokens":50}},"session_id":"s"}`,
+	} {
+		cs.handleReadLoopLine(line)
+	}
+
+	var got []string
+	for len(cs.events) > 0 {
+		evt := <-cs.events
+		if evt.Type != core.EventSubagent {
+			t.Fatalf("unexpected non-subagent event leaked: %+v", evt)
+		}
+		sub := evt.Subagent
+		switch sub.Phase {
+		case core.SubagentStarted:
+			got = append(got, fmt.Sprintf("started:%s:%s/%s bg=%t prompt=%s", sub.ID, sub.Kind, sub.Title, sub.Background, sub.Prompt))
+		case core.SubagentStep:
+			got = append(got, fmt.Sprintf("step:%s:%s:%s:%s", sub.ID, sub.Step.Kind, sub.Step.Tool, sub.Step.Text))
+		case core.SubagentFinished:
+			got = append(got, fmt.Sprintf("finished:%s:%s:%s", sub.ID, sub.Status, sub.Summary))
+		}
+	}
+
+	want := []string{
+		"started:tm-1:teammate/reviewer bg=true prompt=Review the patch",
+		"step:tm-1:tool_use:Read:Reading session.go",
+		"step:tm-1:info::Looks solid",
+		"step:tm-1:info::Verified 2 files",
+		"finished:tm-1:completed:LGTM",
+		"started:toolu_ra_1:remote_agent/Remote runner bg=true prompt=Run suite",
+		"finished:toolu_ra_1:completed:first pass",
+		"started:toolu_ra_1:remote_agent/Remote runner bg=true prompt=",
+		"step:toolu_ra_1:info::rerunning",
+		"finished:toolu_ra_1:failed:timeout",
+		"started:toolu_ra_1:/Remote runner resumed bg=true prompt=",
+		"finished:toolu_ra_1:cancelled:",
+		"started:wf-t1:local_workflow/wf step bg=false prompt=",
+		"started:wf-t2:workflow/wf outer bg=false prompt=",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("subagent events =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if cs.lastUsage != nil {
+		t.Fatalf("unparented sidechain overwrote lastUsage: %#v", cs.lastUsage)
+	}
+}
