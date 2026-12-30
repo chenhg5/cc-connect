@@ -981,6 +981,7 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.usageIncomplete = true
 		}
 		toolInput, rawInputMap := formatACPToolInput(u.RawInput)
+		s.trackScheduleCancelLocked(u.ID, toolName, rawInputMap)
 		if !idle {
 			if isAgyScheduleTool(toolName, rawInputMap) {
 				s.stepHadScheduleTool = true
@@ -1025,12 +1026,17 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		if u.Status == "completed" || u.Status == "failed" || u.Status == "cancelled" || u.Status == "canceled" {
 			outputFields := decodeACPObject(u.RawOutput)
 			rawResult := extractACPToolResult(u.Content, u.RawOutput, outputFields)
+			s.settleScheduleCancelLocked(u.ID, u.Status, rawResult)
 			if !idle {
 				s.stopScheduleGuardTimerLocked()
 				wasQuiet := s.stepSawQuietUsage
 				s.resetScheduleGuardStepTextLocked()
-				if _, isSched := s.activeSchedules[u.ID]; isSched {
+				if schedule, isSched := s.activeSchedules[u.ID]; isSched {
 					if u.Status == "completed" && strings.Contains(rawResult, "Tool is running as a background task") {
+						if match := agyScheduleTaskIDRe.FindStringSubmatch(rawResult); len(match) > 0 {
+							schedule.taskID = match[1]
+							s.activeSchedules[u.ID] = schedule
+						}
 						s.stepHadScheduleTool = true
 					} else {
 						delete(s.activeSchedules, u.ID)

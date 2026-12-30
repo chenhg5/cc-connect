@@ -104,6 +104,43 @@ func waitString(t *testing.T, ch <-chan string, label string) string {
 	}
 }
 
+func TestAgyACPCancelBackgroundSchedule(t *testing.T) {
+	s := newUnitAgyACPSession()
+	t.Cleanup(s.cancel)
+	s.prompts["1"] = &agyACPPrompt{}
+
+	for _, item := range []struct{ callID, taskID string }{
+		{"cron-call", "session/task-cron"},
+		{"other-call", "session/task-other"},
+	} {
+		emitSessionUpdate(t, s, map[string]any{
+			"sessionUpdate": "tool_call", "toolCallId": item.callID, "name": "schedule",
+			"status": "in_progress", "rawInput": map[string]any{"CronExpression": "*/5 * * * *"},
+		})
+		emitSessionUpdate(t, s, map[string]any{
+			"sessionUpdate": "tool_call_update", "toolCallId": item.callID,
+			"status": "completed", "content": "Tool is running as a background task with task id: " + item.taskID,
+		})
+	}
+	for _, status := range []string{"failed", "completed"} {
+		emitSessionUpdate(t, s, map[string]any{
+			"sessionUpdate": "tool_call", "toolCallId": status, "title": "Run manage_task",
+			"status": "in_progress", "rawInput": map[string]any{"Action": "kill", "TaskId": "session/task-cron"},
+		})
+		emitSessionUpdate(t, s, map[string]any{
+			"sessionUpdate": "tool_call_update", "toolCallId": status,
+			"status": status, "content": `Task "session/task-cron" cancelled.`,
+		})
+		_, cronActive := s.activeSchedules["cron-call"]
+		if cronActive != (status == "failed") {
+			t.Errorf("after %s cancellation: cron active = %v", status, cronActive)
+		}
+		if _, active := s.activeSchedules["other-call"]; !active {
+			t.Errorf("after %s cancellation: unrelated schedule was removed", status)
+		}
+	}
+}
+
 func TestAgyACPScheduleGuardHelperProcess(t *testing.T) {
 	if os.Getenv("CC_AGY_GUARD_FIXTURE") != "1" {
 		return

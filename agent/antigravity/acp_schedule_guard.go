@@ -29,9 +29,11 @@ var agyACPScheduleGuardQuietDelay = 3 * time.Second
 var agyScheduleExpiryGrace = 60 * time.Second
 
 type agyActiveSchedule struct {
-	label     string
-	isDaemon  bool
-	expiresAt time.Time
+	label       string
+	isDaemon    bool
+	expiresAt   time.Time
+	taskID      string
+	cancelCalls map[string]struct{}
 }
 
 type agyGuardPromptReq struct {
@@ -175,6 +177,55 @@ func claimsScheduledFollowUp(text string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	agyScheduleTaskIDRe    = regexp.MustCompile(`(?m)^Tool is running as a background task with task id:[ 	]*(\S+)`)
+	agyScheduleCancelledRe = regexp.MustCompile(`(?m)^Task "([^"\r\n]+)" (?:cancelled|is not running)\b`)
+)
+
+func (s *agyACPSession) trackScheduleCancelLocked(callID, name string, input map[string]any) {
+	name = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(name, "?")))
+	tool := strings.TrimPrefix(strings.TrimPrefix(name, "running "), "run ")
+	if callID == "" || (tool != "manage_task" && !strings.HasPrefix(tool, "manage_task ")) {
+		return
+	}
+	arg := func(keys ...string) string {
+		for _, key := range keys {
+			if value, ok := input[key].(string); ok && value != "" {
+				return strings.TrimSpace(strings.Trim(value, `"`))
+			}
+		}
+		return ""
+	}
+	taskID := arg("TaskId", "taskId", "task_id")
+	if !strings.EqualFold(arg("Action", "action"), "kill") || taskID == "" {
+		return
+	}
+	for id, schedule := range s.activeSchedules {
+		if schedule.taskID != taskID {
+			continue
+		}
+		if schedule.cancelCalls == nil {
+			schedule.cancelCalls = make(map[string]struct{})
+			s.activeSchedules[id] = schedule
+		}
+		schedule.cancelCalls[callID] = struct{}{}
+	}
+}
+
+func (s *agyACPSession) settleScheduleCancelLocked(callID, status, result string) {
+	for id, schedule := range s.activeSchedules {
+		if _, pending := schedule.cancelCalls[callID]; !pending {
+			continue
+		}
+		delete(schedule.cancelCalls, callID)
+		if status == "completed" {
+			if match := agyScheduleCancelledRe.FindStringSubmatch(result); len(match) > 0 && match[1] == schedule.taskID {
+				delete(s.activeSchedules, id)
+			}
+		}
+	}
 }
 
 func (s *agyACPSession) pruneExpiredSchedulesLocked(now time.Time) {
