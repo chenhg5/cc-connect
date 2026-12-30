@@ -44,6 +44,35 @@ type Platform interface {
 	Stop() error
 }
 
+// StrictInboundAdmissionPlatform marks an adapter instance whose ordinary
+// MessageHandler deliveries must use the committed inbound continuation.
+// The adapter must choose this mode before Start; it cannot mix legacy and
+// strict deliveries on the same instance. The legacy handler fails closed
+// when this capability is true, except for explicitly marked, genuinely
+// timestamp-free original messages. A misconfigured Engine always rejects.
+type StrictInboundAdmissionPlatform interface {
+	RequiresStrictInboundAdmission() bool
+}
+
+// StrictInboundAdmissionBinder is called before Start, after Core has opened
+// the durable strict ledger. It is an optional adapter capability.
+type StrictInboundAdmissionBinder interface {
+	BindStrictInboundEngine(*Engine)
+}
+
+// StrictInboundStageResetter clears adapter-local staged members when an
+// authorized committed /new actually executes. Core calls it while holding
+// the admission gate; implementations may only take a short local stage lock.
+type StrictInboundStageResetter interface {
+	ClearStrictInboundStage(sessionKey, actorID string)
+}
+
+// CommentaryFlushPlatform opts a platform into receiving completed commentary
+// parts as independent messages during the current agent turn.
+type CommentaryFlushPlatform interface {
+	SupportsCommentaryFlush() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
@@ -59,11 +88,32 @@ var ErrMaybeDelivered = errors.New("message may have been delivered")
 // process writer. The backend invalidated its session; the user must resend.
 var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
 
+// ErrNoRetryableMessage, ErrRetryTurnHasTools, ErrRetryTurnMismatch and
+// ErrRetryTurnTooLong are returned by SessionLatestTurnReverter
+// implementations when /retry cannot revert the latest turn.
+var (
+	ErrNoRetryableMessage = errors.New("no previous user message to retry")
+	ErrRetryTurnHasTools  = errors.New("latest turn used tools")
+	ErrRetryTurnMismatch  = errors.New("agent's latest user message does not match local history")
+	// ErrRetryTurnTooLong means the latest turn has more messages than the
+	// reverter looks at, so its user message is out of reach.
+	ErrRetryTurnTooLong = errors.New("latest turn is too long to retry")
+	// ErrRetryTurnHasAttachments means the latest user message carried
+	// attachments, which a resend cannot replay yet.
+	ErrRetryTurnHasAttachments = errors.New("latest turn has attachments")
+)
+
 // ReplyContextReconstructor is an optional interface for platforms that can
 // recreate a reply context from a session key. This is needed for cron jobs
 // to send messages to users without an incoming message.
 type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
+}
+
+// QuotedQuestionReplyPolicy lets a platform require an explicit quoted question
+// for text answers in contexts where unrelated messages share a conversation.
+type QuotedQuestionReplyPolicy interface {
+	RequiresQuotedQuestionReply(replyCtx any) bool
 }
 
 // RelayGroupVisibilityTarget is an optional interface for platforms that
@@ -227,8 +277,12 @@ type SystemPromptSupporter interface {
 //   - the agent cannot determine the current project directory
 //
 // The engine treats a false return as "clear the stored ID and start fresh".
+//
+// cwd is the working directory previously reported for this session (empty when
+// none was captured, e.g. a record predating cwd capture). Validators use it to
+// locate the transcript, falling back to their configured work_dir when empty.
 type SessionIDValidator interface {
-	ValidateSessionID(ctx context.Context, sessionID string) bool
+	ValidateSessionID(ctx context.Context, sessionID, cwd string) bool
 }
 
 // TypingIndicator is an optional interface for platforms that can show a
@@ -252,6 +306,19 @@ type TypingIndicatorDone interface {
 // include @user notifications when replying in group chats.
 type AtMentionSender interface {
 	ReplyWithAt(ctx context.Context, replyCtx any, content string, atUsers []string, atAll bool) error
+}
+
+// ImageBatchSender extends ImageSender to optionally group images into one
+// platform message while preserving the input order and reply context.
+// ImageBatchSize <= 1 disables grouping. Single-image requests use ImageSender;
+// the final group of a multi-image request may still contain one image.
+// SendImageBatch must upload the complete group before publishing it, reuse one
+// delivery ID across internal retries, and return nil only after confirmation.
+// An error can leave delivery uncertain: callers must stop, not replay confirmed
+// groups or fall back to individual images. A new call is a new delivery.
+type ImageBatchSender interface {
+	ImageBatchSize() int
+	SendImageBatch(ctx context.Context, replyCtx any, images []ImageAttachment) error
 }
 
 // ImageSender is an optional interface for platforms that support sending images.
@@ -315,6 +382,12 @@ type ButtonOption struct {
 // Buttons is a 2D slice: each inner slice is one row of buttons.
 type InlineButtonSender interface {
 	SendWithButtons(ctx context.Context, replyCtx any, content string, buttons [][]ButtonOption) error
+}
+
+// ScopedPermissionButtons identifies adapters that return the request ID in
+// inline permission callbacks. Older adapters only recognize perm:<action>.
+type ScopedPermissionButtons interface {
+	SupportsScopedPermissionButtons() bool
 }
 
 // CardSender is an optional interface for platforms that support sending
@@ -418,6 +491,21 @@ type Agent interface {
 	Stop() error
 }
 
+type UserFacingError interface {
+	error
+	UserMessage() string
+}
+
+// ConcurrentSessionAgent is an optional capability interface for agents that
+// can maintain multiple independent AgentSessions at once. Background lanes
+// (/bg) start a second session while the first keeps running, so an agent that
+// multiplexes all sessions through one server, pane or global turn must return
+// false. Agents that do not implement this interface are assumed to support
+// concurrent sessions (backward compatible).
+type ConcurrentSessionAgent interface {
+	SupportsConcurrentSessions() bool
+}
+
 // AgentSession represents a running interactive agent session with a persistent process.
 type AgentSession interface {
 	// Send sends a user message (with optional images and files) to the running
@@ -439,6 +527,18 @@ type AgentSession interface {
 	Close() error
 }
 
+// SessionLatestTurnReverter removes the latest user turn from the agent-side
+// session so a replacement can be submitted without duplicating context.
+//
+// expectedText is the exact prompt cc-connect last sent to the agent.
+// Implementations must return ErrRetryTurnMismatch instead of reverting unless
+// the agent's latest user message text equals it (ignoring surrounding
+// whitespace), for example when the last send failed before the agent stored
+// it, so an earlier, successful turn is never reverted by mistake.
+type SessionLatestTurnReverter interface {
+	RevertLatestUserMessage(expectedText string) error
+}
+
 // PermissionResult represents the user's decision on a permission request.
 type PermissionResult struct {
 	Behavior     string         `json:"behavior"`               // "allow" or "deny"
@@ -451,6 +551,70 @@ type PermissionResult struct {
 type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
 }
+
+// PerTurnProcessSession is an optional interface for agent sessions whose
+// Send starts a new CLI process for every turn. A Send while a turn is still
+// running would start a second process on the same agent conversation; the
+// two processes then overwrite each other's steps in the conversation store
+// (losing one side from the agent's memory), and before the conversation ID
+// is known the second one opens a separate conversation. /ps therefore queues
+// the text as the next turn for these sessions instead of sending it.
+type PerTurnProcessSession interface {
+	SpawnsProcessPerTurn() bool
+}
+
+// SteerDisposition is what the harness actually agreed to do with a steered
+// input, derived from its prompt acknowledgement. It is NOT inferred from the
+// transport write succeeding — a successful write only proves the bytes left
+// cc-connect, not that the running turn will see them.
+type SteerDisposition string
+
+const (
+	// SteerQueued means the harness accepted the input into the in-flight
+	// turn's native queue. This is the outcome the user expects from steer.
+	SteerQueued SteerDisposition = "queued"
+	// SteerStarted means the harness had already finished the previous turn
+	// and started a new run for this input. Nothing is lost, but the input is
+	// NOT a supplement to the task the user thought was still running.
+	SteerStarted SteerDisposition = "started"
+	// SteerHandled means an extension or input handler consumed the prompt
+	// without a model run.
+	SteerHandled SteerDisposition = "handled"
+	// SteerUnconfirmed means the input was written to the transport but the
+	// adapter has no acknowledgement contract to prove acceptance.
+	SteerUnconfirmed SteerDisposition = "unconfirmed"
+)
+
+// SteerResult reports the outcome of a busy-steer delivery attempt.
+type SteerResult struct {
+	Disposition SteerDisposition
+	// ContinuesTurn means a native "started" run remains part of the current
+	// bridge turn: its adapter coalesces completion and will emit only one
+	// terminal event. False means an old terminal precedes the new run's events.
+	ContinuesTurn bool
+	// RequestID is the adapter-side correlation id for the prompt request,
+	// when the transport supports one (Pi RPC). Empty otherwise.
+	RequestID string
+}
+
+// BusySteerSender is the native, ACK-aware mid-turn capability. Agents that can
+// report {"queued"|"started"|"handled"} should implement it so the engine can
+// tell the user what actually happened instead of assuming success.
+//
+// Automatic steering requires both a true capability check and this cancellable
+// sender. Explicit supplements may use a legacy native sender; generic Send is
+// never assumed to support mid-turn input. Unknown delivery is not replayed.
+type BusySteerSender interface {
+	SupportsBusySteer() bool
+	SendBusySteer(ctx context.Context, text, messageID string, images []ImageAttachment, files []FileAttachment) (SteerResult, error)
+}
+
+// SteerNotAcceptedError certifies that the input did not reach the running task.
+// Only this error permits automatic queue fallback; unknown delivery is never replayed.
+type SteerNotAcceptedError struct{ Err error }
+
+func (e *SteerNotAcceptedError) Error() string { return e.Err.Error() }
+func (e *SteerNotAcceptedError) Unwrap() error { return e.Err }
 
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
 type ToolAuthorizer interface {
@@ -504,6 +668,36 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// ModelListTimeoutProvider is an optional interface for agents whose model
+// lookup needs more time than the engine's default.
+type ModelListTimeoutProvider interface {
+	ModelListTimeout() time.Duration
+}
+
+// SessionModelStarter is an optional interface for agents that can start or
+// resume a session with a model override without mutating the agent's default
+// model. It is required for model_scope = "session".
+type SessionModelStarter interface {
+	StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error)
+}
+
+// SessionReasoningEffortStarter is an optional interface for agents that can
+// start or resume a session with a per-session model and reasoning effort
+// without mutating the agent's defaults. It lets /reasoning pin an effort to
+// one session under model_scope = "session". An empty model or effort means
+// the agent default.
+type SessionReasoningEffortStarter interface {
+	StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (AgentSession, error)
+}
+
+// PinnedModelProviderResolver is an optional interface for SessionModelStarter
+// agents that start a pinned model on whichever configured provider serves it,
+// not only on the active provider. For them a provider switch only warns about
+// a pin that no configured provider serves.
+type PinnedModelProviderResolver interface {
+	ResolvesPinnedModelProvider() bool
+}
+
 // ReasoningEffortSwitcher is an optional interface for agents that support
 // runtime switching of reasoning effort.
 type ReasoningEffortSwitcher interface {
@@ -514,15 +708,22 @@ type ReasoningEffortSwitcher interface {
 
 // ModelOption describes a selectable model.
 type ModelOption struct {
-	Name  string // model identifier passed to CLI
-	Desc  string // short description (display_name or empty)
-	Alias string // optional short alias for the /model command (e.g. "codex" for "gpt-5.3-codex")
+	Name             string // model identifier passed to CLI
+	Desc             string // short description (display_name or empty)
+	Alias            string // optional short alias for the /model command (e.g. "codex" for "gpt-5.3-codex")
+	CurrentVariantID string // saved model ID represented by this option, if collapsed
 }
 
 // UsageReporter is an optional interface for agents that can report account or
 // model quota usage from their backing provider.
 type UsageReporter interface {
 	GetUsage(ctx context.Context) (*UsageReport, error)
+}
+
+// ReplyFooterUsageOptOut lets an agent with a slow quota probe skip automatic
+// reply-footer lookups. The explicit /usage command still calls UsageReporter.
+type ReplyFooterUsageOptOut interface {
+	SkipReplyFooterUsage() bool
 }
 
 // UsageReport is a provider-neutral quota snapshot returned by UsageReporter.
@@ -534,6 +735,8 @@ type UsageReport struct {
 	Plan      string
 	Buckets   []UsageBucket
 	Credits   *UsageCredits
+
+	ShowAllBuckets bool // Show independent quota groups in the full usage report.
 }
 
 // UsageBucket groups one logical quota, such as standard requests or code review.
@@ -572,6 +775,16 @@ type ContextUsageReporter interface {
 // the on-disk transcript ("transcript-recovered") in logs and diagnostics.
 type UsageSourceReporter interface {
 	GetUsageSource() string
+}
+
+// GoalContinuationProvider is an optional capability for sessions that can
+// observe a persisted goal and request an internal continuation.
+// Unknown status must be reported as known=false. A zero limit is unlimited.
+type GoalContinuationProvider interface {
+	GoalContinuationEnabled() bool
+	GoalStatus() (status string, known bool)
+	GoalContinuationPrompt() string
+	GoalContinuationLimit() int
 }
 
 // ContextUsage describes runtime context consumption for the active session.
@@ -635,9 +848,29 @@ type SkillCatalogProvider interface {
 	ListSkills(ctx context.Context) ([]*Skill, error)
 }
 
+// ErrSessionDeletionUncertain means an adapter could not confirm whether a
+// timed-out deletion stopped or committed. The ID must remain quarantined;
+// callers must not treat this as a safe rollback and reactivate it. Only a
+// later deletion attempt that succeeds lifts the quarantine.
+var ErrSessionDeletionUncertain = errors.New("session deletion outcome is uncertain; retry the deletion to confirm it, or verify the agent process and session before restarting")
+
+// ErrSessionDeletionNotSupported means the agent cannot delete sessions (for
+// example, its CLI does not implement the delete RPC). Callers show the
+// localized "not supported" message instead of the adapter error.
+var ErrSessionDeletionNotSupported = errors.New("agent does not support session deletion")
+
 // SessionDeleter is an optional interface for agents that support deleting sessions.
+// For a nonempty ID, a nil error confirms deletion. Unsupported operations and
+// failures must return an error so callers do not discard state for a session
+// that still exists.
 type SessionDeleter interface {
 	DeleteSession(ctx context.Context, sessionID string) error
+}
+
+// SessionResumeCommandProvider supplies a terminal command for a native session.
+// It returns an empty string when the session cannot be resumed by command.
+type SessionResumeCommandProvider interface {
+	SessionResumeCommand(sessionID string) string
 }
 
 type SessionTitleProvider interface {
@@ -744,6 +977,22 @@ type StreamingCardPlatform interface {
 	CreateStreamingCard(ctx context.Context, replyCtx any) (StreamingCard, error)
 }
 
+// CardPreviewPlatform opts into transient answer snapshots from agents that
+// can stream an answer before they know its final text.
+type CardPreviewPlatform interface {
+	StreamingCardPlatform
+	WantsCardPreviews() bool
+}
+
+type cardPreviewKey struct{}
+
+// CardPreviewsEnabled reports whether the current interactive session can
+// display EventCardPreview snapshots. Other sessions keep their normal stream.
+func CardPreviewsEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(cardPreviewKey{}).(bool)
+	return enabled
+}
+
 // CardStatus represents the visual status of a card header.
 type CardStatus string
 
@@ -758,4 +1007,21 @@ const (
 // updating the visual status of a preview card header.
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
+}
+
+// WarmStandbyStats summarizes an agent's per-agent warm-standby process pool.
+type WarmStandbyStats struct {
+	Enabled          bool
+	PoolKey          string
+	StandbyProcesses int
+	StandbyPID       int
+	Hits             uint64
+	Misses           uint64
+}
+
+// WarmStandbyProvider is optionally implemented by Agents that maintain a
+// bounded pre-warmed standby process pool (e.g. Antigravity ACP).
+type WarmStandbyProvider interface {
+	WarmStandbyStats() WarmStandbyStats
+	DrainWarmStandby()
 }

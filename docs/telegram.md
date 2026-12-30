@@ -90,6 +90,25 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   "id1,id2" → only these Telegram user IDs can interact with the bot.
 # allow_from = "123456789"
 
+# quiet_group_queue_notice: in groups, skip the "message queued" reply sent
+# when a message arrives while the agent is still busy. The message is still
+# queued and answered in order; a "queue full" notice is still sent because
+# that message is dropped. Private chats are unaffected. Default false.
+# quiet_group_queue_notice = true
+
+# enable_reactions adds a reaction to each incoming message (default ⚡).
+# reaction_emoji picks the emoji; Telegram only accepts its standard reaction
+# set (e.g. 👀 👍 🔥 🎉), otherwise the reaction is skipped.
+# enable_reactions = true
+# reaction_emoji = "👀"
+
+# allow_chat: which groups the bot answers in (groups and supergroups only;
+# private chats are governed by allow_from alone).
+#   Not set (default) or "*" → every group the bot is in.
+#   "id1,id2" → only these chat IDs; messages and button clicks from other
+#   groups are ignored. Supergroup IDs usually look like -1001234567890.
+# allow_chat = "-1001234567890"
+
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
 #   http://127.0.0.1:7890
@@ -123,6 +142,14 @@ Notes:
 - `proxy` accepts HTTP or SOCKS5 proxy URLs.
 - Leave `proxy_username` and `proxy_password` empty when the proxy does not require authentication.
 - The proxy only affects Telegram Bot API requests for this Telegram platform instance.
+
+### 2.2 Optional: Expand Automatically Generated Details
+
+Add `expand_auto_details = true` to the Telegram `[projects.platforms.options]` table to start automatically generated Details blocks expanded in new and edited rich messages. The default is `false` (collapsed). Authored `<details>` blocks keep their own open state.
+
+### 2.3 Optional: Forward Stickers
+
+By default, stickers are ignored. Add `forward_stickers = true` to the Telegram `[projects.platforms.options]` table to pass each sticker to the agent as text: its emoji, sticker pack, format (static, animated or video) and `file_id`. The sticker file itself is not downloaded. Group chats still need a mention, a reply to the bot or `group_reply_all`, as with other messages.
 
 ---
 
@@ -222,6 +249,25 @@ Telegram topics include a `message_thread_id`. cc-connect uses that thread ID
 as part of the Telegram session key, so each topic has its own independent
 conversation context. This applies to forum topics in groups and private chat
 topics when Telegram includes `message_thread_id`.
+
+### 6.4 Replying to Messages
+
+When Telegram includes the original message, the agent receives its available text, including supported rich content, as `[Reply to NAME]: ...`. A non-empty quote selection supplied by Telegram appears as `[Quote]: ...`. Rich excerpts and quote selections are each limited to 2,000 Unicode code points, including any `[truncated]` marker. A rich excerpt can also be marked `[truncated]` if it reaches a processing limit.
+
+### 6.5 OpenCode Commentary as Separate Messages
+
+When OpenCode returns completed text parts marked as `commentary`, Telegram
+delivers each part as a separate message immediately. A later `final_answer`
+part is sent as the final message without replaying commentary that was already
+delivered. Text without phase metadata keeps the existing single-message
+aggregation behavior.
+
+The boundary is provider metadata from the current OpenCode run, not a model-
+supplied chat target. Every segment uses the Telegram chat and topic already
+bound to the incoming message. Stable OpenCode part IDs suppress replayed
+completed parts, including retries. If a commentary send fails, only its unsent
+suffix is retained for the terminal fallback; long parts are split at Telegram's
+message limit without resending successful chunks.
 
 ---
 

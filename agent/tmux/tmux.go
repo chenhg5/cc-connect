@@ -143,6 +143,11 @@ func New(opts map[string]any) (core.Agent, error) {
 
 func (a *Agent) Name() string { return "tmux" }
 
+// SupportsConcurrentSessions reports whether each lane gets its own tmux
+// window. With the default shared window, two lanes would type into the same
+// pane and read each other's scrollback.
+func (a *Agent) SupportsConcurrentSessions() bool { return a.windowPerSession }
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.RLock()
 	sessionName := a.sessionName
@@ -194,12 +199,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		// Always cd to the workspace directory so the shell (and any init_command)
 		// starts in the right place, regardless of tmux's -c flag behaviour.
 		if workDir != "" && workDir != "." {
-			if err := sendKeys(target, "cd "+shellQuote(workDir)); err != nil {
+			if err := sendKeys("", target, "cd "+shellQuote(workDir)); err != nil {
 				slog.Warn("tmux: cd failed", "work_dir", workDir, "err", err)
 			}
 		}
 		if initCmd != "" {
-			if err := sendKeys(target, initCmd); err != nil {
+			if err := sendKeys("", target, initCmd); err != nil {
 				slog.Warn("tmux: init_command failed", "cmd", initCmd, "err", err)
 			} else {
 				slog.Info("tmux: init_command sent", "cmd", initCmd, "target", target)
@@ -214,7 +219,18 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 	}
 
-	return newTmuxSession(ctx, target, sessionID, promptPat, time.Duration(pollMs)*time.Millisecond, stripInputBlock, stripPatterns, workDir)
+	sess, err := newTmuxSession(ctx, target, sessionID, promptPat, time.Duration(pollMs)*time.Millisecond, stripInputBlock, stripPatterns, workDir)
+	if err != nil {
+		return nil, err
+	}
+	// Pin the pane by id: prompts and output then stay with it whatever
+	// pane of the window becomes active later.
+	if paneID, socket, err := resolvePane("", target); err == nil {
+		sess.paneID, sess.socketPath = paneID, socket
+	} else {
+		slog.Warn("tmux: could not pin the session's pane; following the window target", "target", target, "err", err)
+	}
+	return sess, nil
 }
 
 // resolveTarget returns the tmux target string and the window name for the given workDir.

@@ -57,28 +57,10 @@ func TestAppServerSession_AsyncUserInputIgnoresChildThread(t *testing.T) {
 	}
 }
 
-type asyncSteerWriter struct {
-	s       *appServerSession
-	request struct {
-		ID     int64          `json:"id"`
-		Method string         `json:"method"`
-		Params map[string]any `json:"params"`
-	}
-}
-
-func (w *asyncSteerWriter) Write(p []byte) (int, error) {
-	if err := json.Unmarshal(p, &w.request); err != nil {
-		return 0, err
-	}
-	w.s.handleResponse(rpcResponseEnvelope{ID: w.request.ID, Result: json.RawMessage(`{"turnId":"active"}`)})
-	return len(p), nil
-}
-func (*asyncSteerWriter) Close() error { return nil }
-
 func TestAppServerSession_SteerUserInputUsesActiveTurn(t *testing.T) {
 	s := &appServerSession{ctx: context.Background(), currentTurn: "active", pending: make(map[int64]chan rpcResponseEnvelope)}
 	s.threadID.Store("parent")
-	w := &asyncSteerWriter{s: s}
+	w := &steerWriter{s: s, replyTurn: "active"}
 	s.stdin = w
 	steered, err := s.SteerUserInput("Which database?: SQLite")
 	if err != nil || !steered {

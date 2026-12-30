@@ -21,6 +21,7 @@ func TestSwitchHydratesAgentHistoryForCurrent(t *testing.T) {
 	e := NewEngine("test", &switchHistoryAgent{}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
 	msg := &Message{SessionKey: "test:user", Platform: "test", UserID: "user", Content: "/switch 1", ReplyCtx: "ctx"}
+	e.sessions.NewSideSession(msg.SessionKey, "prior chat").SetAgentSessionID("gemini-session", e.agent.Name())
 	e.ReceiveMessage(p, msg)
 	s := e.sessions.GetOrCreateActive(msg.SessionKey)
 	if got := s.HistoryLen(); got != 2 {

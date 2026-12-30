@@ -3,6 +3,7 @@ package telegram
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-telegram/bot/models"
 )
@@ -11,11 +12,28 @@ import (
 // and formats it so the AI agent can see the context of what the user is replying to.
 // Returns the enriched content string, or empty string if this is not a reply.
 func enrichReplyContent(msg *models.Message) string {
-	if msg.ReplyToMessage == nil {
+	if msg == nil {
 		return ""
 	}
+	var selected string
+	if quote := msg.Quote; quote != nil {
+		selected = quote.Text
+		if strings.TrimSpace(selected) == "" && len(quote.RichTexts) > 0 {
+			selected = decodedRichReplyText(quote.RichTexts, false)
+		}
+		if strings.TrimSpace(selected) != "" {
+			selected = "[Quote]: " + truncateTelegramReply(selected, false)
+		} else {
+			selected = ""
+		}
+	}
+	return joinRichReply(selected, telegramOriginalReply(msg.ReplyToMessage))
+}
 
-	original := msg.ReplyToMessage
+func telegramOriginalReply(original *models.Message) string {
+	if original == nil {
+		return ""
+	}
 	var parts []string
 
 	// Extract text content from the original message
@@ -23,6 +41,10 @@ func enrichReplyContent(msg *models.Message) string {
 		parts = append(parts, original.Text)
 	} else if original.Caption != "" {
 		parts = append(parts, original.Caption)
+	} else if original.RichMessage != nil {
+		if text := decodedRichReplyText(original.RichMessage, true); text != "" {
+			parts = append(parts, text)
+		}
 	}
 
 	if original.Location != nil {
@@ -62,5 +84,35 @@ func enrichReplyContent(msg *models.Message) string {
 		}
 	}
 
+	// Rich text is already bounded in decodedRichReplyText; plain text and captions keep their existing, untruncated behaviour.
 	return fmt.Sprintf("[Reply to %s]: %s", fromName, strings.Join(parts, " "))
+}
+
+const (
+	telegramReplyRuneLimit = 2000
+	telegramReplyTruncated = " [truncated]"
+)
+
+// The limit covers the whole reply: at most telegramReplyRuneLimit runes
+// including the marker. Text that already fits and is not flagged as limited is
+// returned unchanged, so a second pass over output that carries the marker
+// changes nothing and no suffix has to be guessed.
+func truncateTelegramReply(text string, limited bool) string {
+	runeCount := utf8.RuneCountInString(text)
+	if text == "" || (runeCount <= telegramReplyRuneLimit && !limited) {
+		return text
+	}
+	keep := telegramReplyRuneLimit - utf8.RuneCountInString(telegramReplyTruncated)
+	if runeCount > keep {
+		count := 0
+		for index := range text {
+			if count == keep {
+				text = text[:index]
+				break
+			}
+			count++
+		}
+		text = strings.TrimRight(text, " \t\n\r")
+	}
+	return text + telegramReplyTruncated
 }

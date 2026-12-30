@@ -35,8 +35,26 @@ func imageDecryptMaterial(img *imageItem) (encParam, aesKeyBase64 string, ok boo
 }
 
 func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem) (images []core.ImageAttachment, files []core.FileAttachment, audio *core.AudioAttachment) {
-	if p == nil || len(items) == 0 || strings.TrimSpace(p.cdnBaseURL) == "" {
-		return nil, nil, nil
+	images, files, audio, _ = p.collectInboundMediaDetailed(ctx, items)
+	return images, files, audio
+}
+
+func fileMediaFailureNote(name string) string {
+	if name != "" {
+		return fmt.Sprintf("[前面有文件 %q 下载或解密失败]", name)
+	}
+	return "[前面有一份文件下载或解密失败]"
+}
+
+func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []messageItem) (images []core.ImageAttachment, files []core.FileAttachment, audio *core.AudioAttachment, failedNotes []string) {
+	if p == nil || len(items) == 0 {
+		return nil, nil, nil, nil
+	}
+	if strings.TrimSpace(p.cdnBaseURL) == "" {
+		if mediaOnlyItems(items) || hasStageableMedia(items) {
+			return nil, nil, nil, []string{inboundMediaFailureNotice}
+		}
+		return nil, nil, nil, nil
 	}
 	dlCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -61,11 +79,20 @@ func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem)
 	var extraVoiceN int
 
 	for _, it := range items {
+		if ctx.Err() != nil {
+			return images, files, audio, nil
+		}
 		switch it.Type {
 		case messageItemImage:
 			img := it.ImageItem
 			enc, keyB64, hasKey := imageDecryptMaterial(img)
-			if enc == "" || !tryEnc(enc) {
+			if enc == "" {
+				if ctx.Err() == nil {
+					failedNotes = append(failedNotes, "[前面有一张图片下载或解密失败]")
+				}
+				continue
+			}
+			if !tryEnc(enc) {
 				continue
 			}
 			var buf []byte
@@ -76,7 +103,11 @@ func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem)
 				buf, err = downloadPlainCDN(dlCtx, client, base, enc, "weixin inbound image-plain")
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return images, files, audio, nil
+				}
 				slog.Warn("weixin: inbound image CDN failed", "error", err)
+				failedNotes = append(failedNotes, "[前面有一张图片下载或解密失败]")
 				continue
 			}
 			mt := detectImageMime(buf)
@@ -84,20 +115,37 @@ func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem)
 
 		case messageItemFile:
 			f := it.FileItem
+			var rawName string
+			if f != nil {
+				rawName = strings.TrimSpace(f.FileName)
+			}
 			if f == nil || f.Media == nil {
+				if ctx.Err() == nil {
+					failedNotes = append(failedNotes, fileMediaFailureNote(rawName))
+				}
 				continue
 			}
 			enc := strings.TrimSpace(f.Media.EncryptQueryParam)
 			keyB64 := strings.TrimSpace(f.Media.AESKey)
-			if enc == "" || keyB64 == "" || !tryEnc(enc) {
+			if enc == "" || keyB64 == "" {
+				if ctx.Err() == nil {
+					failedNotes = append(failedNotes, fileMediaFailureNote(rawName))
+				}
+				continue
+			}
+			if !tryEnc(enc) {
 				continue
 			}
 			buf, err := downloadAndDecryptCDN(dlCtx, client, base, enc, keyB64, "weixin inbound file")
 			if err != nil {
+				if ctx.Err() != nil {
+					return images, files, audio, nil
+				}
 				slog.Warn("weixin: inbound file CDN failed", "error", err)
+				failedNotes = append(failedNotes, fileMediaFailureNote(rawName))
 				continue
 			}
-			name := strings.TrimSpace(f.FileName)
+			name := rawName
 			if name == "" {
 				name = "attachment.bin"
 			}
@@ -110,16 +158,29 @@ func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem)
 		case messageItemVideo:
 			v := it.VideoItem
 			if v == nil || v.Media == nil {
+				if ctx.Err() == nil {
+					failedNotes = append(failedNotes, "[前面有一段视频下载或解密失败]")
+				}
 				continue
 			}
 			enc := strings.TrimSpace(v.Media.EncryptQueryParam)
 			keyB64 := strings.TrimSpace(v.Media.AESKey)
-			if enc == "" || keyB64 == "" || !tryEnc(enc) {
+			if enc == "" || keyB64 == "" {
+				if ctx.Err() == nil {
+					failedNotes = append(failedNotes, "[前面有一段视频下载或解密失败]")
+				}
+				continue
+			}
+			if !tryEnc(enc) {
 				continue
 			}
 			buf, err := downloadAndDecryptCDN(dlCtx, client, base, enc, keyB64, "weixin inbound video")
 			if err != nil {
+				if ctx.Err() != nil {
+					return images, files, audio, nil
+				}
 				slog.Warn("weixin: inbound video CDN failed", "error", err)
+				failedNotes = append(failedNotes, "[前面有一段视频下载或解密失败]")
 				continue
 			}
 			files = append(files, core.FileAttachment{MimeType: "video/mp4", Data: buf, FileName: "video.mp4"})
@@ -140,6 +201,9 @@ func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem)
 			}
 			buf, err := downloadAndDecryptCDN(dlCtx, client, base, enc, keyB64, "weixin inbound voice")
 			if err != nil {
+				if ctx.Err() != nil {
+					return images, files, audio, nil
+				}
 				slog.Warn("weixin: inbound voice CDN failed", "error", err)
 				continue
 			}
@@ -161,5 +225,5 @@ func (p *Platform) collectInboundMedia(ctx context.Context, items []messageItem)
 			}
 		}
 	}
-	return images, files, audio
+	return images, files, audio, failedNotes
 }

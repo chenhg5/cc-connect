@@ -138,7 +138,7 @@ func (m sessionsModel) viewDetail() string {
 	record := m.records[m.selected]
 
 	var b strings.Builder
-	b.WriteString(headerStyle.Render(fmt.Sprintf("Session: %s (%s)", record.GlobalID, record.Name)))
+	b.WriteString(headerStyle.Render(sessionHeader(record)))
 	b.WriteString("\n")
 	b.WriteString(dimStyle.Render(fmt.Sprintf("Platform: %s | User: %s | Group: %s | Messages: %d",
 		record.Platform, displayUser(record), displayGroup(record), record.Messages)))

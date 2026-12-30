@@ -1,18 +1,19 @@
 package daemon
 
 import (
-	"bytes"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func captureSlog(t *testing.T) (get func() string, restore func()) {
 	t.Helper()
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	return func() string { return buf.String() }, func() { slog.SetDefault(prev) }

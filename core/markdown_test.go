@@ -20,6 +20,20 @@ func TestStripMarkdown(t *testing.T) {
 		{"inline code", "use `os.path.join`", "use os.path.join"},
 		{"fenced code block", "```go\nfmt.Println(\"hi\")\n```", "fmt.Println(\"hi\")"},
 
+		// Regression: code contents must stay literal.
+		{"inline code cron", "Run `*/5 * * * *`", "Run */5 * * * *"},
+		{"inline code multiplication", "Use `a*b*c`", "Use a*b*c"},
+		{"fenced python code", "```python\n# comment\ndef f(**kwargs):\n    return g(**kwargs)\n```", "# comment\ndef f(**kwargs):\n    return g(**kwargs)"},
+		{"bold around inline code", "**run `x`**", "run x"},
+		{"inline code dollar", "Use `$1 * $2 * $3`", "Use $1 * $2 * $3"},
+		{"fenced code dollar", "```sh\necho '$1 ** $2 **'\n```", "echo '$1 ** $2 **'"},
+		{"inline code in link text", "[Use `a*b*c`](https://example.com)", "Use a*b*c (https://example.com)"},
+		{"code placeholder collision", "\x000\x00 `a*b*c`", "\x000\x00 a*b*c"},
+		{"fenced code with backticks", "```python\n# `a*b*c`\n```", "# `a*b*c`"},
+		{"stray backticks around fenced code", "a ` b\n```\nx*y*z\n```\nc ` d", "a  b\nx*y*z\n\nc  d"},
+		{"adjacent inline code", "`a`1`b`", "a1b"},
+		{"code whitespace cleanup", " \n```\n  a\n\n\n\nb  \n```\n ", "a\n\nb"},
+
 		// Regression: underscore forms must NOT be stripped, since the same
 		// patterns appear in legitimate identifiers. Stripping them used to
 		// produce e.g. "mysnakecase_var" and "init", corrupting code

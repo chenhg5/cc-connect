@@ -71,7 +71,7 @@ func validateTimerJob(j *TimerJob) error {
 		return fmt.Errorf("prompt and exec are mutually exclusive")
 	}
 	mode := NormalizeCronSessionMode(j.SessionMode)
-	if mode != "" && mode != "new_per_run" {
+	if mode != "" && mode != "reuse" && mode != "new_per_run" {
 		return fmt.Errorf("invalid session_mode %q (want reuse, new_per_run, or new-per-run)", j.SessionMode)
 	}
 	if j.Mode != "" {
@@ -420,6 +420,9 @@ func (ts *TimerScheduler) executeJob(jobID string) {
 		case err = <-done:
 		case <-time.After(timeout):
 			err = fmt.Errorf("job timed out after %v", timeout)
+			if !engine.AbortTimerRun(job.ID) {
+				err = fmt.Errorf("job timed out after %v; no running turn found to stop", timeout)
+			}
 		}
 	} else {
 		err = <-done

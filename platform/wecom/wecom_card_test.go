@@ -69,7 +69,7 @@ func TestBuildWeComTemplateCard_TextNotice(t *testing.T) {
 	}
 }
 
-func TestParseWeComPermissionResponse(t *testing.T) {
+func TestParseWeComCardAction(t *testing.T) {
 	tests := []struct {
 		key      string
 		wantText string
@@ -79,16 +79,39 @@ func TestParseWeComPermissionResponse(t *testing.T) {
 		{"perm:deny", "deny", true},
 		{"perm:allow_all", "allow all", true},
 		{"perm:deny_all", "deny all", true},
+		{"cmd:/foreground 3", "/foreground 3", false},
+		{"cmd:/background show 3", "/background show 3", false},
+		{"cmd:/background history 2", "/background history 2", false},
+		{"cmd:allow", "cmd:allow", false},
+		{"askq:s.id:0:1", "askq:s.id:0:1", false},
 		{"act:/stop", "act:/stop", false},
 		{"custom_key", "custom_key", false},
 	}
 
 	for _, tt := range tests {
-		gotText, gotPerm := parseWeComPermissionResponse(tt.key)
+		gotText, gotPerm := parseWeComCardAction(tt.key)
 		if gotText != tt.wantText || gotPerm != tt.wantPerm {
-			t.Errorf("parseWeComPermissionResponse(%q) = (%q, %v), want (%q, %v)",
+			t.Errorf("parseWeComCardAction(%q) = (%q, %v), want (%q, %v)",
 				tt.key, gotText, gotPerm, tt.wantText, tt.wantPerm)
 		}
+	}
+}
+
+func TestWSEventCallback_BackgroundCardRoutesAsClickerCommand(t *testing.T) {
+	p, captured := newCapturedWSPlatform()
+	p.allowFrom = "alice"
+	p.handleEventCallback(wsFrame{Body: json.RawMessage(`{
+		"msgid":"action-3", "chatid":"room", "from":{"userid":"alice"},
+		"event":{"eventtype":"template_card_event","event_key":"cmd:/background show 3"}
+	}`)})
+	select {
+	case msg := <-captured:
+		if msg.Content != "/background show 3" || msg.IsPermissionResponse ||
+			msg.SessionKey != "wecom:room:alice" || msg.UserID != "alice" || msg.MessageID != "action-3" {
+			t.Fatalf("unexpected background card command: %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no card action dispatched")
 	}
 }
 

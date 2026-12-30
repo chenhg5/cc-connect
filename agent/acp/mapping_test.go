@@ -248,6 +248,30 @@ func TestMapSessionUpdate_toolCall_withRawInput(t *testing.T) {
 	}
 }
 
+func TestMapSessionUpdate_toolCall_antigravityPascalCaseRawInput(t *testing.T) {
+	params := json.RawMessage(`{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "tool_call",
+			"toolCallId": "c1",
+			"title": "run_command",
+			"kind": "execute",
+			"status": "pending",
+			"rawInput": {"CommandLine": "cat /tmp/out.txt", "toolSummary": "read output"}
+		}
+	}`)
+	evs := mapSessionUpdate("", params)
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(evs))
+	}
+	if evs[0].Type != core.EventToolUse {
+		t.Fatalf("expected EventToolUse, got %s", evs[0].Type)
+	}
+	if evs[0].ToolInput != "cat /tmp/out.txt" {
+		t.Fatalf("expected tool input 'cat /tmp/out.txt', got %q", evs[0].ToolInput)
+	}
+}
+
 func TestSummarizeACPToolInput(t *testing.T) {
 	tests := []struct {
 		name string
@@ -278,6 +302,36 @@ func TestSummarizeACPToolInput(t *testing.T) {
 			kind: "unknown_tool",
 			raw:  `{"key": "value"}`,
 			want: "{\n  \"key\": \"value\"\n}",
+		},
+		{
+			name: "antigravity execute uses CommandLine",
+			kind: "execute",
+			raw:  `{"CommandLine":"git status --short","NotificationTimeoutSeconds":240,"WaitMsBeforeAsync":10000,"toolSummary":"check status"}`,
+			want: "git status --short",
+		},
+		{
+			name: "antigravity read uses Path",
+			kind: "read",
+			raw:  `{"EndLine":160,"Path":"/tmp/pricing.md","StartLine":1}`,
+			want: "/tmp/pricing.md",
+		},
+		{
+			name: "antigravity edit uses Path",
+			kind: "edit",
+			raw:  `{"Path":"/tmp/main.go","Replacement":"package main"}`,
+			want: "/tmp/main.go",
+		},
+		{
+			name: "antigravity CommandLine without kind",
+			kind: "",
+			raw:  `{"CommandLine":"ls -la /tmp"}`,
+			want: "ls -la /tmp",
+		},
+		{
+			name: "antigravity path without kind",
+			kind: "",
+			raw:  `{"Path":"/tmp/schedule.md","Prompt":"summarize"}`,
+			want: "/tmp/schedule.md",
 		},
 	}
 	for _, tt := range tests {

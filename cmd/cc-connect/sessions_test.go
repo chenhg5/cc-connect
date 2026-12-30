@@ -337,3 +337,12 @@ func TestTruncate(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionHeader_OmitsEmptyName(t *testing.T) {
+	if got := sessionHeader(sessionRecord{GlobalID: "demo:s1"}); got != "Session: demo:s1" {
+		t.Fatalf("sessionHeader(unnamed) = %q", got)
+	}
+	if got := sessionHeader(sessionRecord{GlobalID: "demo:s2", Name: "Release team · Alice"}); got != "Session: demo:s2 (Release team · Alice)" {
+		t.Fatalf("sessionHeader(named) = %q", got)
+	}
+}

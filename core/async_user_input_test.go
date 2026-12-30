@@ -74,6 +74,20 @@ func waitAsyncInput(t *testing.T, check func() bool) {
 	t.Fatal("async question journey did not reach expected state")
 }
 
+func pendingAsyncID(t *testing.T, e *Engine, key string) string {
+	t.Helper()
+	state := e.lookupInteractiveState(key)
+	if state == nil {
+		t.Fatal("expected an active session")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.pendingUserInput == nil || state.pendingUserInput.id == "" {
+		t.Fatal("expected a pending question with a callback ID")
+	}
+	return state.pendingUserInput.id
+}
+
 // User actions: start a task, answer its card while work continues, then tap
 // the old card again. The duplicate must not become another agent message.
 func TestCUJ_AsyncUserInput_CardAnswerWhileWorking(t *testing.T) {
@@ -95,12 +109,13 @@ func TestCUJ_AsyncUserInput_CardAnswerWhileWorking(t *testing.T) {
 	waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) == 1 })
 	s.events <- Event{Type: EventUserInputRequest, RequestID: "q1", Questions: testQuestions()}
 	card := waitForSentCard(t, &p.stubCardPlatform)
-	if countCardActionValues(card, "askq:cTE:0:") != 3 {
+	prefix := "askq:" + pendingAsyncID(t, e, key) + ":0:"
+	if countCardActionValues(card, prefix) != 3 {
 		t.Fatalf("question card lacks scoped option buttons: %#v", card)
 	}
 	// A final response can still arrive before the question is answered.
 	s.events <- Event{Type: EventText, Content: "Independent work continues."}
-	send("askq:cTE:0:2")
+	send(prefix + "2")
 	waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.steered) == 1 })
 	s.mu.Lock()
 	answer := s.steered[0]
@@ -108,7 +123,7 @@ func TestCUJ_AsyncUserInput_CardAnswerWhileWorking(t *testing.T) {
 	if !strings.Contains(answer, "Which database?: SQLite") {
 		t.Fatalf("steered answer = %q", answer)
 	}
-	send("askq:cTE:0:2")
+	send(prefix + "2")
 	s.events <- Event{Type: EventText, Content: "\nTask completed."}
 	s.events <- Event{Type: EventResult, Content: "Task completed.", Done: true}
 	waitAsyncInput(t, func() bool {
@@ -134,8 +149,9 @@ func TestAsyncUserInput_LateFreeTextAnswerAndStaleCard(t *testing.T) {
 	key := "plain:user"
 	e.interactiveStates[key] = state
 	e.showAsyncUserInput(state, p, "ctx", Event{RequestID: "old", Questions: testQuestions()})
+	stale := "askq:" + pendingAsyncID(t, e, key) + ":0:1"
 	e.showAsyncUserInput(state, p, "ctx", Event{RequestID: "new", Questions: []UserQuestion{{Question: "Your preference?"}}})
-	if _, handled := e.handleAsyncUserInput(p, &Message{SessionKey: key}, "askq:b2xk:0:1", key, e.sessions); !handled {
+	if _, handled := e.handleAsyncUserInput(p, &Message{SessionKey: key}, stale, key, e.sessions); !handled {
 		t.Fatal("stale card was not dropped")
 	}
 	prompt, handled := e.handleAsyncUserInput(p, &Message{SessionKey: key, ReplyCtx: "ctx"}, "custom answer", key, e.sessions)
@@ -172,6 +188,7 @@ func TestCUJ_AsyncUserInput_AnswerAfterTurnCompleted(t *testing.T) {
 	s.mu.Lock()
 	s.active = false
 	s.mu.Unlock()
+	stale := "askq:" + pendingAsyncID(t, e, key) + ":0:2"
 	send("2")
 	waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) == 2 })
 	s.mu.Lock()
@@ -180,7 +197,7 @@ func TestCUJ_AsyncUserInput_AnswerAfterTurnCompleted(t *testing.T) {
 	if answer != "Which database?: SQLite" {
 		t.Fatalf("late answer = %q", answer)
 	}
-	send("askq:bGF0ZQ:0:2")
+	send(stale)
 	s.events <- Event{Type: EventResult, Content: "Answer received.", Done: true}
 	waitAsyncInput(t, func() bool {
 		for _, msg := range p.getSent() {

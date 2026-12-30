@@ -13,9 +13,16 @@ import (
 	"strings"
 )
 
+// windowsTaskSettingsExpr builds the settings set that both task registration
+// and the reuse repair path apply. Task Scheduler's defaults stop a task after
+// 72 hours (ExecutionTimeLimit PT72H) and kill it when the machine goes on
+// battery, so a background daemon has to opt out of all three.
+const windowsTaskSettingsExpr = `New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`
+
 const (
-	windowsTaskName   = ServiceName
-	windowsScriptName = "cc-connect-daemon.ps1"
+	windowsTaskName         = ServiceName
+	windowsScriptName       = "cc-connect-daemon.vbs"
+	legacyWindowsScriptName = "cc-connect-daemon.ps1"
 )
 
 var runPowerShell = func(script string) (string, error) {
@@ -40,6 +47,9 @@ func newPlatformManager() (Manager, error) {
 func (*schtasksManager) Platform() string { return "schtasks" }
 
 func (m *schtasksManager) Install(cfg Config) error {
+	if _, err := exec.LookPath("wscript.exe"); err != nil {
+		return fmt.Errorf("wscript.exe not found: Windows daemon launcher requires Windows Script Host")
+	}
 	if err := os.MkdirAll(DefaultDataDir(), 0755); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
@@ -65,13 +75,23 @@ func (m *schtasksManager) Install(cfg Config) error {
 		slog.Warn("schtasks: stop existing task failed", "error", err)
 	}
 	if err := deleteWindowsTask(); err != nil {
-		if windowsTaskMatchesAction(scriptPath) {
-			if err := m.Start(); err != nil {
-				return fmt.Errorf("start existing task: %w", err)
-			}
-			return nil
+		if !windowsTaskMatchesAction(scriptPath) {
+			return err
 		}
-		return err
+		// The delete failed but the registered task already launches this
+		// script, so it can be reused instead of recreated. A task registered
+		// by an older cc-connect still carries the Task Scheduler defaults,
+		// which stop the daemon after 72 hours and on battery, so apply the
+		// settings before starting it again. Install() has stopped the task by
+		// now, and returning here without a repair would leave the user with a
+		// stopped daemon that keeps the bug.
+		if err := repairWindowsTaskSettings(); err != nil {
+			return err
+		}
+		if err := m.Start(); err != nil {
+			return fmt.Errorf("start existing task: %w", err)
+		}
+		return nil
 	}
 
 	if err := createWindowsTask(scriptPath); err != nil {
@@ -80,6 +100,9 @@ func (m *schtasksManager) Install(cfg Config) error {
 
 	if err := m.Start(); err != nil {
 		return fmt.Errorf("start task: %w", err)
+	}
+	if err := removeWindowsTaskScript(legacyWindowsTaskScriptPath()); err != nil {
+		slog.Warn("schtasks: remove legacy PowerShell launcher failed", "error", err)
 	}
 	return nil
 }
@@ -91,8 +114,10 @@ func (*schtasksManager) Uninstall() error {
 	if err := deleteWindowsTask(); err != nil {
 		return err
 	}
-	if err := os.Remove(windowsTaskScriptPath()); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove task script: %w", err)
+	for _, scriptPath := range []string{windowsTaskScriptPath(), legacyWindowsTaskScriptPath()} {
+		if err := removeWindowsTaskScript(scriptPath); err != nil {
+			return fmt.Errorf("remove task script: %w", err)
+		}
 	}
 	return nil
 }
@@ -139,21 +164,33 @@ func windowsTaskScriptPath() string {
 	return filepath.Join(DefaultDataDir(), windowsScriptName)
 }
 
+func legacyWindowsTaskScriptPath() string {
+	return filepath.Join(DefaultDataDir(), legacyWindowsScriptName)
+}
+
+func removeWindowsTaskScript(scriptPath string) error {
+	if err := os.Remove(scriptPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func windowsTaskAction(scriptPath string) string {
-	return fmt.Sprintf(`powershell.exe %s`, windowsTaskActionArgs(scriptPath))
+	return fmt.Sprintf(`wscript.exe %s`, windowsTaskActionArgs(scriptPath))
 }
 
 func windowsTaskActionArgs(scriptPath string) string {
-	return fmt.Sprintf(`-WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s"`, scriptPath)
+	return fmt.Sprintf(`//B //NoLogo "%s"`, scriptPath)
 }
 
 func createWindowsTask(scriptPath string) error {
 	out, err := runPowerShell(fmt.Sprintf(`
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument %s
+$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument %s
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName %s -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
-`, powerShellLiteral(windowsTaskActionArgs(scriptPath)), powerShellLiteral(windowsTaskName)))
+$settings = %s
+Register-ScheduledTask -TaskName %s -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+`, powerShellLiteral(windowsTaskActionArgs(scriptPath)), windowsTaskSettingsExpr, powerShellLiteral(windowsTaskName)))
 	if err != nil {
 		return fmt.Errorf("register scheduled task: %s (%w)", out, err)
 	}
@@ -166,7 +203,7 @@ $task = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue
 if ($null -eq $task) { exit 1 }
 $expectedArgs = %s
 foreach ($action in $task.Actions) {
-	if (($action.Execute -ieq 'powershell.exe') -and ($action.Arguments -eq $expectedArgs)) {
+	if (($action.Execute -ieq 'wscript.exe') -and ($action.Arguments -eq $expectedArgs)) {
 		Write-Output 'true'
 		exit 0
 	}
@@ -176,14 +213,31 @@ exit 1
 	return err == nil && strings.EqualFold(strings.TrimSpace(out), "true")
 }
 
+// repairWindowsTaskSettings applies the expected settings to an already
+// registered task. Set-ScheduledTask overwrites the whole settings set, so this
+// is idempotent and does not need a preceding check.
+func repairWindowsTaskSettings() error {
+	out, err := runPowerShell(fmt.Sprintf(`
+$settings = %s
+Set-ScheduledTask -TaskName %s -Settings $settings | Out-Null
+`, windowsTaskSettingsExpr, powerShellLiteral(windowsTaskName)))
+	if err != nil {
+		return fmt.Errorf("update scheduled task settings: %s (%w)", out, err)
+	}
+	return nil
+}
+
 func buildWindowsTaskScript(cfg Config) string {
 	var sb strings.Builder
-	sb.WriteString("$ErrorActionPreference = 'Stop'\r\n")
-	writePowerShellEnv(&sb, "CC_LOG_FILE", cfg.LogFile)
-	writePowerShellEnv(&sb, "CC_LOG_MAX_SIZE", strconv.FormatInt(cfg.LogMaxSize, 10))
-	writePowerShellEnv(&sb, "CC_LOG_MAX_BACKUPS", strconv.Itoa(cfg.LogMaxBackups))
+	sb.WriteString("Option Explicit\r\n")
+	sb.WriteString("Dim shell, processEnv, exitCode\r\n")
+	sb.WriteString("Set shell = CreateObject(\"WScript.Shell\")\r\n")
+	sb.WriteString("Set processEnv = shell.Environment(\"Process\")\r\n")
+	writeVBScriptEnv(&sb, "CC_LOG_FILE", cfg.LogFile)
+	writeVBScriptEnv(&sb, "CC_LOG_MAX_SIZE", strconv.FormatInt(cfg.LogMaxSize, 10))
+	writeVBScriptEnv(&sb, "CC_LOG_MAX_BACKUPS", strconv.Itoa(cfg.LogMaxBackups))
 	if cfg.EnvPATH != "" {
-		writePowerShellEnv(&sb, "PATH", cfg.EnvPATH)
+		writeVBScriptEnv(&sb, "PATH", cfg.EnvPATH)
 	}
 	if len(cfg.EnvExtra) > 0 {
 		keys := make([]string, 0, len(cfg.EnvExtra))
@@ -201,21 +255,27 @@ func buildWindowsTaskScript(cfg Config) string {
 			if value == "" {
 				continue
 			}
-			writePowerShellEnv(&sb, key, value)
+			writeVBScriptEnv(&sb, key, value)
 		}
 	}
-	fmt.Fprintf(&sb, "Set-Location -LiteralPath %s\r\n", powerShellLiteral(cfg.WorkDir))
-	sb.WriteString("while ($true) {\r\n")
-	fmt.Fprintf(&sb, "  & %s\r\n", powerShellLiteral(cfg.BinaryPath))
-	sb.WriteString("  $exitCode = $LASTEXITCODE\r\n")
-	sb.WriteString("  if ($exitCode -eq 0) { exit 0 }\r\n")
-	sb.WriteString("  Start-Sleep -Seconds 10\r\n")
-	sb.WriteString("}\r\n")
+	fmt.Fprintf(&sb, "shell.CurrentDirectory = %s\r\n", vbScriptLiteral(cfg.WorkDir))
+	sb.WriteString("Do\r\n")
+	// Window style 0 keeps the console-subsystem cc-connect binary off the interactive desktop.
+	fmt.Fprintf(&sb, "  exitCode = shell.Run(Chr(34) & %s & Chr(34), 0, True)\r\n", vbScriptLiteral(cfg.BinaryPath))
+	sb.WriteString("  If exitCode = 0 Then WScript.Quit 0\r\n")
+	sb.WriteString("  WScript.Sleep 10000\r\n")
+	sb.WriteString("Loop\r\n")
 	return sb.String()
 }
 
-func writePowerShellEnv(sb *strings.Builder, key, value string) {
-	fmt.Fprintf(sb, "$env:%s = %s\r\n", key, powerShellLiteral(value))
+func writeVBScriptEnv(sb *strings.Builder, key, value string) {
+	fmt.Fprintf(sb, "processEnv(%s) = %s\r\n", vbScriptLiteral(key), vbScriptLiteral(value))
+}
+
+func vbScriptLiteral(value string) string {
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }
 
 func powerShellLiteral(value string) string {
@@ -225,24 +285,81 @@ func powerShellLiteral(value string) string {
 }
 
 func stopWindowsTask() error {
+	lockedProcessID, expectedBinary := installedWindowsProcess()
 	out, err := runPowerShell(fmt.Sprintf(`
+$currentScript = %s
+$legacyScript = %s
+$lockedProcessId = %d
+$expectedBinary = %s
+$launcherPids = @(
+	Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+		$commandLine = [string]$_.CommandLine
+		($_.Name -ieq 'wscript.exe' -or $_.Name -ieq 'powershell.exe') -and
+		($commandLine.IndexOf($currentScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+		 $commandLine.IndexOf($legacyScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+	} | Select-Object -ExpandProperty ProcessId
+)
 $task = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue
-if ($null -eq $task) { exit 0 }
-if ($task.State -eq 'Running') {
+
+if ($null -ne $task -and $task.State -eq 'Running') {
 	Stop-ScheduledTask -TaskName %s
 }
-for ($i = 0; $i -lt 20; $i++) {
+
+$taskStopped = $null -eq $task
+for ($i = 0; -not $taskStopped -and $i -lt 20; $i++) {
 	$task = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue
-	if ($null -eq $task -or $task.State -ne 'Running') { exit 0 }
-	Start-Sleep -Milliseconds 500
+	$taskStopped = $null -eq $task -or $task.State -ne 'Running'
+	if (-not $taskStopped) { Start-Sleep -Milliseconds 500 }
 }
-Write-Error 'scheduled task did not stop within timeout'
-exit 1
-`, powerShellLiteral(windowsTaskName), powerShellLiteral(windowsTaskName), powerShellLiteral(windowsTaskName)))
+if (-not $taskStopped) {
+	Write-Error 'scheduled task did not stop within timeout'
+	exit 1
+}
+
+$childPids = @(
+	Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+		$launcherPids -contains $_.ParentProcessId
+	} | Select-Object -ExpandProperty ProcessId
+)
+foreach ($processId in ($childPids | Sort-Object -Unique)) {
+	Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+	Wait-Process -Id $processId -Timeout 5 -ErrorAction SilentlyContinue
+}
+
+if ($lockedProcessId -gt 0) {
+	$lockedProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $lockedProcessId" -ErrorAction SilentlyContinue
+	$binaryMatches = $null -ne $lockedProcess -and (
+		$lockedProcess.Name -ieq 'cc-connect.exe' -and
+		($expectedBinary -eq '' -or ([string]$lockedProcess.ExecutablePath).Equals($expectedBinary, [System.StringComparison]::OrdinalIgnoreCase))
+	)
+	if ($binaryMatches) {
+		Stop-Process -Id $lockedProcessId -Force -ErrorAction SilentlyContinue
+		Wait-Process -Id $lockedProcessId -Timeout 5 -ErrorAction SilentlyContinue
+	}
+}
+`, powerShellLiteral(windowsTaskScriptPath()), powerShellLiteral(legacyWindowsTaskScriptPath()), lockedProcessID,
+		powerShellLiteral(expectedBinary), powerShellLiteral(windowsTaskName), powerShellLiteral(windowsTaskName),
+		powerShellLiteral(windowsTaskName)))
 	if err != nil {
 		return fmt.Errorf("stop scheduled task: %s (%w)", out, err)
 	}
 	return nil
+}
+
+func installedWindowsProcess() (int, string) {
+	meta, err := LoadMeta()
+	if err != nil || meta.WorkDir == "" {
+		return 0, ""
+	}
+	data, err := os.ReadFile(filepath.Join(meta.WorkDir, ".config.toml.lock"))
+	if err != nil {
+		return 0, meta.BinaryPath
+	}
+	processID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || processID <= 0 {
+		return 0, meta.BinaryPath
+	}
+	return processID, meta.BinaryPath
 }
 
 func startWindowsTask() error {
