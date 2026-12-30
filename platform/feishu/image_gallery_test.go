@@ -165,7 +165,10 @@ func galleryKeys(t *testing.T, message galleryMessage) []string {
 	}
 	var card struct {
 		Schema string `json:"schema"`
-		Body   struct {
+		Config struct {
+			WidthMode string `json:"width_mode"`
+		} `json:"config"`
+		Body struct {
 			Elements []struct {
 				Tag    string `json:"tag"`
 				Mode   string `json:"combination_mode"`
@@ -178,7 +181,7 @@ func galleryKeys(t *testing.T, message galleryMessage) []string {
 	if err := json.Unmarshal([]byte(content), &card); err != nil {
 		t.Fatal(err)
 	}
-	if card.Schema != "2.0" || len(card.Body.Elements) != 1 {
+	if card.Schema != "2.0" || card.Config.WidthMode != "fill" || len(card.Body.Elements) != 1 {
 		t.Fatalf("invalid card: %s", content)
 	}
 	el := card.Body.Elements[0]

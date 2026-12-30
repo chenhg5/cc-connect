@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 type testCardColumn struct {
@@ -82,6 +84,43 @@ func TestBuildCardJSON_FillsWidthAndKeepsPlainMarkdown(t *testing.T) {
 			first := c.Body.Elements[0]
 			if first.Tag != "markdown" || first.Content != content {
 				t.Errorf("first element = %+v, want the Markdown unchanged", first)
+			}
+		})
+	}
+}
+
+func TestFeishuCard2_FillsWindowForRichAndProgressCards(t *testing.T) {
+	progress := progressPayload(t, core.ProgressCardStateRunning, false,
+		core.ProgressCardEntry{Kind: core.ProgressEntryThinking, Text: "planning"})
+	for name, card := range map[string]string{
+		"rich streaming":  buildRichCard(core.CardStatusWorking, "", nil, "answer", true, ""),
+		"rich final":      buildRichCard(core.CardStatusDone, "", nil, "answer", false, ""),
+		"status fallback": buildCardJSONWithStatus("answer", core.CardStatusError),
+		"progress":        buildProgressCardJSONFromPayload(progress),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got struct {
+				Schema string `json:"schema"`
+				Config struct {
+					WidthMode     string `json:"width_mode"`
+					StreamingMode bool   `json:"streaming_mode"`
+					UpdateMulti   bool   `json:"update_multi"`
+				} `json:"config"`
+			}
+			if err := json.Unmarshal([]byte(card), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Schema != "2.0" || got.Config.WidthMode != "fill" {
+				t.Fatalf("schema = %q, width_mode = %q; want 2.0 and fill", got.Schema, got.Config.WidthMode)
+			}
+			if strings.Contains(card, "wide_screen_mode") {
+				t.Fatalf("card uses legacy wide_screen_mode: %s", card)
+			}
+			if name == "rich streaming" && !got.Config.StreamingMode {
+				t.Fatal("rich streaming mode was lost")
+			}
+			if name == "progress" && !got.Config.UpdateMulti {
+				t.Fatal("progress multi-update was lost")
 			}
 		})
 	}
