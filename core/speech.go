@@ -78,7 +78,9 @@ func (w *OpenAIWhisper) Transcribe(ctx context.Context, audio []byte, format str
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+w.APIKey)
+	if w.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+w.APIKey)
+	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	resp, err := w.Client.Do(req)

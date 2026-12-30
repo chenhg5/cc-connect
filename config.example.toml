@@ -591,7 +591,7 @@ level = "info" # debug, info, warn, error
 
 # [speech]
 # enabled = true
-# provider = "openai"    # "openai", "groq", or "qwen" / "openai"、"groq" 或 "qwen"
+# provider = "openai"    # "openai" | "groq" | "qwen" | "gemini" | "funasr"
 # language = ""          # e.g. "zh", "en"; empty = auto-detect / 如 "zh"、"en"；留空自动检测
 #
 # [speech.openai]
@@ -604,6 +604,14 @@ level = "info" # debug, info, warn, error
 # [speech.groq]
 # api_key = "gsk_xxx"
 # model = "whisper-large-v3-turbo"
+#
+# # For local voice notes, set provider = "funasr" above. No key required.
+# # 本地转写请将上方 provider 设为 "funasr"，无需密钥。
+# # funasr-server --host 127.0.0.1 --model sensevoice --device cpu
+# [speech.funasr]
+# base_url = "http://127.0.0.1:8000/v1"
+# model = "sensevoice"
+# api_key = ""           # optional for an authenticated proxy / 仅在代理要求认证时填写
 
 # =============================================================================
 # Text-to-Speech (Voice Reply) / 文字转语音（语音回复）

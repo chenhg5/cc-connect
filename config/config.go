@@ -337,13 +337,18 @@ type RelayConfig struct {
 // SpeechConfig configures speech-to-text for voice messages.
 type SpeechConfig struct {
 	Enabled  bool   `toml:"enabled"`
-	Provider string `toml:"provider"` // "openai" | "groq" | "qwen" | "gemini"
+	Provider string `toml:"provider"` // "openai" | "groq" | "qwen" | "gemini" | "funasr"
 	Language string `toml:"language"` // e.g. "zh", "en"; empty = auto-detect
 	OpenAI   struct {
 		APIKey  string `toml:"api_key"`
 		BaseURL string `toml:"base_url"`
 		Model   string `toml:"model"`
 	} `toml:"openai"`
+	FunASR struct {
+		APIKey  string `toml:"api_key,omitempty"`
+		BaseURL string `toml:"base_url,omitempty"`
+		Model   string `toml:"model,omitempty"`
+	} `toml:"funasr,omitempty"`
 	Groq struct {
 		APIKey string `toml:"api_key"`
 		Model  string `toml:"model"`
