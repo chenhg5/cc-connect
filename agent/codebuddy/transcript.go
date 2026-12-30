@@ -335,8 +335,8 @@ func tailUsageFromTranscript(path string, windowBytes int64, override int) *core
 	return last
 }
 
-// usageFromTranscriptLine parses one transcript line and returns the exact
-// prompt size it records (input + cache_creation + cache_read), or nil.
+// usageFromTranscriptLine parses one transcript line and returns the full
+// prompt size it records (input_tokens, cache prefix included), or nil.
 func usageFromTranscriptLine(line []byte, override int) *core.ContextUsage {
 	if len(line) == 0 || !bytes.Contains(line, []byte(`"usage"`)) {
 		return nil
