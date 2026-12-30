@@ -1865,3 +1865,76 @@ func TestHandleSidechainWithoutParentIsSuppressed(t *testing.T) {
 		t.Fatalf("lastUsage changed after parent-tagged sidechain frame: got %+v, want %+v", gotUsage, wantUsage)
 	}
 }
+
+func TestHandleSubagentExtendedTaskTypesAndCorrelation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 64), ctx: ctx}
+	cs.alive.Store(true)
+
+	for _, line := range []string{
+		`{"type":"system","subtype":"task_started","task_id":"bash1","task_type":"local_bash","description":"sleep 5","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"mon1","task_type":"monitor","description":"watch","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"rbash1","task_type":"remote_bash","description":"remote build","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"cron1","task_type":"cron","description":"nightly","is_backgrounded":true}`,
+		`{"type":"system","subtype":"task_started","task_id":"tm-1","task_type":"in_process_teammate","name":"reviewer","prompt":"Review the patch"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","last_tool_name":"Read","description":"Reading session.go"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","last_tool_name":"Read","description":"Reading session.go"}`,
+		`{"type":"assistant","agent_id":"tm-1","message":{"role":"assistant","content":[{"type":"text","text":"Looks solid"}]},"session_id":"s"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","last_tool_name":"Grep","description":"Grepping tests"}`,
+		`{"type":"system","subtype":"task_progress","task_id":"tm-1","summary":"Verified 2 files"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"tm-1","status":"completed","summary":"LGTM"}`,
+		`{"type":"system","subtype":"task_started","task_id":"ra-1","tool_use_id":"toolu_ra_1","task_type":"remote_agent","description":"Remote runner","prompt":"Run suite"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"ra-1","status":"completed","summary":"first pass"}`,
+		`{"type":"system","subtype":"task_started","task_id":"ra-1","tool_use_id":"toolu_ra_2","task_type":"remote_agent","description":"Remote runner","prompt":"Re-run"}`,
+		`{"type":"assistant","parent_tool_use_id":"toolu_ra_2","message":{"role":"assistant","content":[{"type":"text","text":"rerunning"}]},"session_id":"s"}`,
+		`{"type":"system","subtype":"task_updated","task_id":"ra-1","status":"failed","error":"timeout"}`,
+		`{"type":"system","subtype":"task_updated","task_id":"ra-1","status":"running","description":"Remote runner resumed"}`,
+		`{"type":"system","subtype":"task_updated","task_id":"ra-1","status":"cancelled"}`,
+		`{"type":"system","subtype":"task_started","task_id":"wf-t1","task_type":"local_workflow","description":"wf step"}`,
+		`{"type":"system","subtype":"task_started","task_id":"wf-t2","task_type":"workflow","description":"wf outer"}`,
+		`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"LEAK_TEXT"},{"type":"tool_use","id":"leak_tool","name":"Bash","input":{"command":"echo leak"}}],"usage":{"input_tokens":500,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"output_tokens":50}},"session_id":"s"}`,
+	} {
+		cs.handleReadLoopLine(line)
+	}
+
+	var got []string
+	for len(cs.events) > 0 {
+		evt := <-cs.events
+		if evt.Type != core.EventSubagent {
+			t.Fatalf("unexpected non-subagent event leaked: %+v", evt)
+		}
+		sub := evt.Subagent
+		switch sub.Phase {
+		case core.SubagentStarted:
+			got = append(got, fmt.Sprintf("started:%s:%s/%s bg=%t prompt=%s", sub.ID, sub.Kind, sub.Title, sub.Background, sub.Prompt))
+		case core.SubagentStep:
+			got = append(got, fmt.Sprintf("step:%s:%s:%s:%s", sub.ID, sub.Step.Kind, sub.Step.Tool, sub.Step.Text))
+		case core.SubagentFinished:
+			got = append(got, fmt.Sprintf("finished:%s:%s:%s", sub.ID, sub.Status, sub.Summary))
+		}
+	}
+
+	want := []string{
+		"started:tm-1:teammate/reviewer bg=true prompt=Review the patch",
+		"step:tm-1:tool_use:Read:Reading session.go",
+		"step:tm-1:info::Looks solid",
+		"step:tm-1:info::Verified 2 files",
+		"finished:tm-1:completed:LGTM",
+		"started:toolu_ra_1:remote_agent/Remote runner bg=true prompt=Run suite",
+		"finished:toolu_ra_1:completed:first pass",
+		"started:toolu_ra_1:remote_agent/Remote runner bg=true prompt=",
+		"step:toolu_ra_1:info::rerunning",
+		"finished:toolu_ra_1:failed:timeout",
+		"started:toolu_ra_1:/Remote runner resumed bg=true prompt=",
+		"finished:toolu_ra_1:cancelled:",
+		"started:wf-t1:local_workflow/wf step bg=false prompt=",
+		"started:wf-t2:workflow/wf outer bg=false prompt=",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("subagent events =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if cs.lastUsage != nil {
+		t.Fatalf("unparented sidechain overwrote lastUsage: %#v", cs.lastUsage)
+	}
+}
