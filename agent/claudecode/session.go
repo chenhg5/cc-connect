@@ -30,6 +30,8 @@ import (
 type claudeSession struct {
 	quotaReset       int64 // read-loop only; consumed by a terminal result
 	quotaCredits     bool
+	quotaMu          sync.Mutex
+	quotaWindows     []core.UsageWindow // latest account quota snapshot; guarded by quotaMu
 	cmd              *exec.Cmd
 	stdin            io.WriteCloser
 	stdinMu          sync.Mutex
@@ -703,6 +705,7 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 		// errorCode). A rejected snapshot alone does not mark the turn as
 		// quota-exhausted; it only annotates a confirmed terminal refusal.
 		info, _ := raw["rate_limit_info"].(map[string]any)
+		cs.storeQuotaWindows(info)
 		status, _ := info["status"].(string)
 		switch status {
 		case "allowed", "allowed_warning":
