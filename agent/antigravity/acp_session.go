@@ -74,10 +74,140 @@ func (e *agyACPRPCError) Error() string {
 }
 
 const (
-	agyACPDefaultTurnTimeout = 15 * time.Minute
-	agyACPSettlementTimeout  = 45 * time.Second
-	agyACPIdleFlushDelay     = 1500 * time.Millisecond
+	agyACPDefaultTurnTimeout  = 15 * time.Minute
+	agyACPSettlementTimeout   = 45 * time.Second
+	agyACPIdleFlushDelay      = 1500 * time.Millisecond
+	agyACPModelCatalogRetries = 2
 )
+
+// errAgyACPModelCatalogUnavailable marks session startup attempts where agy
+// returned no available models (typically due to a transient loadCodeAssist /
+// proxy failure cached inside that process) so cc-connect retries with a fresh
+// process instead of surfacing a misleading "Unknown model ID" error.
+var errAgyACPModelCatalogUnavailable = errors.New("model catalog unavailable")
+
+var agyACPModelCatalogRetryDelay = time.Second
+
+type agyACPSessionMeta struct {
+	SessionID       string
+	AvailableModels []string
+	Tier            string
+}
+
+func parseACPSessionMetadata(reply json.RawMessage) agyACPSessionMeta {
+	var out agyACPSessionMeta
+	if len(reply) == 0 {
+		return out
+	}
+	var env struct {
+		SessionID string `json:"sessionId"`
+		Models    *struct {
+			AvailableModels      []json.RawMessage `json:"availableModels"`
+			AvailableModelsSnake []json.RawMessage `json:"available_models"`
+		} `json:"models"`
+		ConfigOptions      []json.RawMessage `json:"configOptions"`
+		ConfigOptionsSnake []json.RawMessage `json:"config_options"`
+		Meta               struct {
+			Antigravity struct {
+				Tier json.RawMessage `json:"tier"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(reply, &env) != nil {
+		return out
+	}
+	out.SessionID = env.SessionID
+	appendModelEntry := func(raw json.RawMessage) {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			if id := strings.TrimSpace(s); id != "" {
+				out.AvailableModels = append(out.AvailableModels, id)
+			}
+			return
+		}
+		var obj struct {
+			ModelID      string `json:"modelId"`
+			ModelIDSnake string `json:"model_id"`
+			ID           string `json:"id"`
+			Value        string `json:"value"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			for _, candidate := range []string{obj.ModelID, obj.ModelIDSnake, obj.ID, obj.Value} {
+				if id := strings.TrimSpace(candidate); id != "" {
+					out.AvailableModels = append(out.AvailableModels, id)
+					return
+				}
+			}
+		}
+	}
+	if env.Models != nil {
+		entries := env.Models.AvailableModels
+		if len(entries) == 0 {
+			entries = env.Models.AvailableModelsSnake
+		}
+		for _, entry := range entries {
+			appendModelEntry(entry)
+		}
+	}
+	if len(out.AvailableModels) == 0 {
+		configs := env.ConfigOptions
+		if len(configs) == 0 {
+			configs = env.ConfigOptionsSnake
+		}
+		for _, rawCfg := range configs {
+			var cfg struct {
+				ID      string            `json:"id"`
+				Options []json.RawMessage `json:"options"`
+			}
+			if json.Unmarshal(rawCfg, &cfg) != nil || cfg.ID != "model" {
+				continue
+			}
+			for _, opt := range cfg.Options {
+				appendModelEntry(opt)
+			}
+			if len(out.AvailableModels) > 0 {
+				break
+			}
+		}
+	}
+	if len(env.Meta.Antigravity.Tier) > 0 {
+		var tierStr string
+		if json.Unmarshal(env.Meta.Antigravity.Tier, &tierStr) == nil {
+			out.Tier = strings.TrimSpace(tierStr)
+		} else {
+			var tierObj struct {
+				DisplayName     string `json:"displayName"`
+				TierDisplayName string `json:"tierDisplayName"`
+				Name            string `json:"name"`
+				ID              string `json:"id"`
+			}
+			if json.Unmarshal(env.Meta.Antigravity.Tier, &tierObj) == nil {
+				for _, candidate := range []string{tierObj.DisplayName, tierObj.TierDisplayName, tierObj.Name, tierObj.ID} {
+					if v := strings.TrimSpace(candidate); v != "" {
+						out.Tier = v
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isAgyACPUnknownModelError(err error) bool {
+	var rpcErr *agyACPRPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32602 {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rpcErr.Message)), "unknown model id")
+}
+
+func formatAgyACPModelCatalogUnavailableError(method, model string) error {
+	if model != "" {
+		return fmt.Errorf("antigravity ACP %s returned empty model catalog for model %q: %w (transient loadCodeAssist/proxy failure; retry later)", method, model, errAgyACPModelCatalogUnavailable)
+	}
+	return fmt.Errorf("antigravity ACP %s returned empty model catalog: %w (transient loadCodeAssist/proxy failure; retry later)", method, errAgyACPModelCatalogUnavailable)
+}
 
 type agyACPPermission struct {
 	id      json.RawMessage
@@ -89,42 +219,43 @@ type agyACPPermission struct {
 
 type agyACPSession struct {
 	*antigravitySession
-	effort                string
-	ctxWindowOverride     int
-	usageMu               sync.Mutex
-	lastUsage             *core.ContextUsage
-	stdin                 io.WriteCloser
-	writeMu               sync.Mutex
-	stateMu               sync.Mutex
-	nextID                int64
-	waiters               map[string]chan agyACPReply
-	prompts               map[string]*agyACPPrompt
-	permissions           map[string]agyACPPermission
-	ready                 bool
-	thought               strings.Builder
-	text                  strings.Builder
-	usage                 agyACPTokenUsage
-	turnError             error
-	turnTimer             *time.Timer
-	turnSequence          uint64
-	turnCancelledSeq      uint64
-	turnDeadline          time.Time
-	turnTerminalPending   bool
-	usageIncomplete       bool
-	contextPrompt         int64
-	reportedContextWindow int
-	idleFlushDelay        time.Duration
-	idleTimer             *time.Timer
-	idleTimerGen          uint64
-	idleActive            bool
-	idleTools             map[string]struct{}
-	idleAnonymousTools    int
-	idleContextStop       func() bool
-	cmd                   *exec.Cmd
-	standby               *agyACPStandbyPool
-	standbySpec           agyACPStandbySpec
-	procCancel            context.CancelFunc
-	supportsClose         bool
+	effort                  string
+	ctxWindowOverride       int
+	usageMu                 sync.Mutex
+	lastUsage               *core.ContextUsage
+	stdin                   io.WriteCloser
+	writeMu                 sync.Mutex
+	stateMu                 sync.Mutex
+	nextID                  int64
+	waiters                 map[string]chan agyACPReply
+	prompts                 map[string]*agyACPPrompt
+	permissions             map[string]agyACPPermission
+	ready                   bool
+	thought                 strings.Builder
+	text                    strings.Builder
+	usage                   agyACPTokenUsage
+	turnError               error
+	turnTimer               *time.Timer
+	turnSequence            uint64
+	turnCancelledSeq        uint64
+	turnDeadline            time.Time
+	turnTerminalPending     bool
+	usageIncomplete         bool
+	contextPrompt           int64
+	reportedContextWindow   int
+	idleFlushDelay          time.Duration
+	idleTimer               *time.Timer
+	idleTimerGen            uint64
+	idleActive              bool
+	idleTools               map[string]struct{}
+	idleAnonymousTools      int
+	idleContextStop         func() bool
+	cmd                     *exec.Cmd
+	standby                 *agyACPStandbyPool
+	standbySpec             agyACPStandbySpec
+	procCancel              context.CancelFunc
+	supportsClose           bool
+	supportsAntigravityTier bool
 }
 
 func buildAgyACPArgs(extraArgs []string, mode string) []string {
@@ -148,12 +279,19 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 		return nil, err
 	}
 	args := buildAgyACPArgs(extraArgs, mode)
-	s := &agyACPSession{
-		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
-		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
-		idleTools: make(map[string]struct{}),
-		standby:   standby,
+	newState := func() *agyACPSession {
+		return &agyACPSession{
+			antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
+			effort:             effort,
+			ctxWindowOverride:  window,
+			waiters:            make(map[string]chan agyACPReply),
+			prompts:            make(map[string]*agyACPPrompt),
+			permissions:        make(map[string]agyACPPermission),
+			idleTools:          make(map[string]struct{}),
+			standby:            standby,
+		}
 	}
+	s := newState()
 	if standby != nil {
 		s.standbySpec = buildAgyACPStandbySpec(command, args, absDir, env)
 		if slot := standby.claim(s.standbySpec); slot != nil {
@@ -167,55 +305,102 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 					slot.terminate()
 				}
 				s.supportsClose = slot.supportsClose
+				s.supportsAntigravityTier = slot.supportsAntigravityTier
 				s.wg.Add(1)
 				go s.readACPClaimed(slot, lines)
 				if err := s.initializeACPSession(resumeID, true); err != nil {
 					_ = s.Close()
-					return nil, err
+					if errors.Is(err, errAgyACPModelCatalogUnavailable) && ctx.Err() == nil {
+						slog.Warn("antigravity ACP standby returned empty model catalog; falling back to cold spawn",
+							"pid", slot.pid(),
+							"error", err)
+						standbySpec := s.standbySpec
+						s = newState()
+						s.standbySpec = standbySpec
+					} else {
+						return nil, err
+					}
+				} else {
+					s.stateMu.Lock()
+					s.ready = true
+					s.stateMu.Unlock()
+					s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
+					return s, nil
 				}
-				s.stateMu.Lock()
-				s.ready = true
-				s.stateMu.Unlock()
-				s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
-				return s, nil
+			} else {
+				slot.stop()
 			}
-			slot.stop()
 		}
 	}
 
-	cmd := exec.CommandContext(s.ctx, command, args...)
-	cmd.Dir = absDir
-	cmd.Env = core.MergeEnv(os.Environ(), env)
-	cmd.WaitDelay = time.Second
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		s.cancel()
+	standbySpec := s.standbySpec
+	resuming := resumeID != "" && resumeID != core.ContinueSession
+	startCold := func(sess *agyACPSession) error {
+		cmd := exec.CommandContext(sess.ctx, command, args...)
+		cmd.Dir = absDir
+		cmd.Env = core.MergeEnv(os.Environ(), env)
+		cmd.WaitDelay = time.Second
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			sess.cancel()
+			return err
+		}
+		sess.stdin = stdin
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			sess.cancel()
+			return err
+		}
+		if err := cmd.Start(); err != nil {
+			_ = stdin.Close()
+			sess.cancel()
+			return fmt.Errorf("antigravity ACP start: %w", err)
+		}
+		sess.cmd = cmd
+		sess.wg.Add(1)
+		go sess.readACP(cmd, stdout)
+		if err := sess.initializeACPSession(resumeID, false); err != nil {
+			_ = sess.Close()
+			return err
+		}
+		sess.stateMu.Lock()
+		sess.ready = true
+		sess.stateMu.Unlock()
+		sess.idleContextStop = context.AfterFunc(sess.ctx, sess.cancelIdleWakeOnContext)
+		return nil
+	}
+
+	catalogRetries := 0
+	for {
+		err := startCold(s)
+		if err == nil {
+			return s, nil
+		}
+		if catalogRetries < agyACPModelCatalogRetries && errors.Is(err, errAgyACPModelCatalogUnavailable) && ctx.Err() == nil {
+			catalogRetries++
+			delay := agyACPModelCatalogRetryDelay * time.Duration(catalogRetries)
+			slog.Warn("antigravity ACP returned empty model catalog; retrying with fresh process",
+				"resume", resuming,
+				"retry", catalogRetries,
+				"max_retries", agyACPModelCatalogRetries,
+				"delay_ms", delay.Milliseconds(),
+				"error", err)
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			}
+			s = newState()
+			s.standbySpec = standbySpec
+			continue
+		}
 		return nil, err
 	}
-	s.stdin = stdin
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		s.cancel()
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		s.cancel()
-		return nil, fmt.Errorf("antigravity ACP start: %w", err)
-	}
-	s.cmd = cmd
-	s.wg.Add(1)
-	go s.readACP(cmd, stdout)
-	if err := s.initializeACPSession(resumeID, false); err != nil {
-		_ = s.Close()
-		return nil, err
-	}
-	s.stateMu.Lock()
-	s.ready = true
-	s.stateMu.Unlock()
-	s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
-	return s, nil
 }
 
 func (s *agyACPSession) initializeACP(resumeID string) error {
@@ -232,10 +417,12 @@ func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize boo
 			return err
 		}
 		s.supportsClose = parseInitSupportsSessionClose(initResult)
+		s.supportsAntigravityTier = parseInitSupportsAntigravityTier(initResult)
 	}
 	method := "session/new"
 	params := map[string]any{"cwd": s.workDir, "mcpServers": []any{}}
-	if resumeID != "" && resumeID != core.ContinueSession {
+	resuming := resumeID != "" && resumeID != core.ContinueSession
+	if resuming {
 		method = "session/resume"
 		params["sessionId"] = resumeID
 	}
@@ -243,25 +430,42 @@ func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize boo
 	if err != nil {
 		return err
 	}
-	var created struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(reply, &created); err != nil || created.SessionID == "" {
+	meta := parseACPSessionMetadata(reply)
+	if meta.SessionID == "" {
 		return fmt.Errorf("antigravity ACP %s returned no session id", method)
 	}
-	s.chatID.Store(created.SessionID)
+	if s.supportsAntigravityTier && len(meta.AvailableModels) == 0 {
+		if !resuming {
+			cleanupEmptyWarmupBrainDir(resolveStandbyStateRoot(core.MergeEnv(os.Environ(), s.extraEnv)), meta.SessionID)
+		}
+		return formatAgyACPModelCatalogUnavailableError(method, s.model)
+	}
+	s.chatID.Store(meta.SessionID)
 	if s.model != "" {
-		if err := s.setACPOption("session/set_model", map[string]any{"sessionId": created.SessionID, "modelId": s.model}, true); err != nil {
+		if err := s.setACPOption("session/set_model", map[string]any{"sessionId": meta.SessionID, "modelId": s.model}, true); err != nil {
+			if len(meta.AvailableModels) == 0 && isAgyACPUnknownModelError(err) {
+				if !resuming {
+					cleanupEmptyWarmupBrainDir(resolveStandbyStateRoot(core.MergeEnv(os.Environ(), s.extraEnv)), meta.SessionID)
+				}
+				return formatAgyACPModelCatalogUnavailableError(method, s.model)
+			}
+			if len(meta.AvailableModels) > 0 && isAgyACPUnknownModelError(err) {
+				diag := fmt.Sprintf("available_models=%d", len(meta.AvailableModels))
+				if meta.Tier != "" {
+					diag += fmt.Sprintf(", tier=%s", meta.Tier)
+				}
+				err = fmt.Errorf("%w (%s)", err, diag)
+			}
 			return err
 		}
 	}
 	if s.effort != "" {
-		if err := s.setACPOption("session/set_config_option", map[string]any{"sessionId": created.SessionID, "configId": "thought_level", "value": s.effort}, true); err != nil {
+		if err := s.setACPOption("session/set_config_option", map[string]any{"sessionId": meta.SessionID, "configId": "thought_level", "value": s.effort}, true); err != nil {
 			return err
 		}
 	}
 	if s.mode != "yolo" {
-		if err := s.setACPOption("session/set_mode", map[string]any{"sessionId": created.SessionID, "modeId": s.mode}, s.mode == "" || s.mode == "default"); err != nil {
+		if err := s.setACPOption("session/set_mode", map[string]any{"sessionId": meta.SessionID, "modeId": s.mode}, s.mode == "" || s.mode == "default"); err != nil {
 			return err
 		}
 	}
