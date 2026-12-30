@@ -100,6 +100,14 @@ type session struct {
 	startupWarning      string
 	resumeSession       bool
 
+	// Startup transcript replay on --resume: CB re-emits historical
+	// assistant/tool_use/tool_result events before processing the first
+	// user message of the current turn. Absorb them so days-old process
+	// cards and assistant text never reach the IM.
+	resumeReplayAbsorbing atomic.Bool
+	resumeTurnSent        atomic.Bool
+	resumeReplayDropped   atomic.Int64
+
 	// debugStderrFn lazily snapshots the child stderr buffer (test seam).
 	debugStderrFn func() string
 }
@@ -240,6 +248,9 @@ func newSession(ctx context.Context, opts sessionOpts) (*session, error) {
 		ctxWindowOverride:   opts.ctxWindowTokens,
 		resumeSession:       opts.sessionID != "" && opts.sessionID != core.ContinueSession,
 	}
+	if s.resumeSession {
+		s.resumeReplayAbsorbing.Store(true)
+	}
 	s.setPermissionMode(opts.mode)
 	s.sessionID.Store(opts.sessionID)
 	// Latch the main session id for this process. On resume opts.sessionID is a
@@ -365,6 +376,13 @@ func (s *session) handleLine(line string) {
 		slog.Debug("codebuddy: non-JSON line", "line", line)
 		return
 	}
+	eventType, _ := raw["type"].(string)
+	// Absorb the --resume transcript replay before any other handling:
+	// replayed events must not emit IM events, update usage/model/session
+	// state, or trigger permission requests.
+	if s.absorbResumeReplay(raw, eventType) {
+		return
+	}
 	// Sub-agent (Task tool) events share the stream-json channel and carry
 	// parent_tool_use_id. They belong to the sub-agent's own context: keep them
 	// out of the main conversation's text, model, session id and usage.
@@ -386,7 +404,6 @@ func (s *session) handleLine(line string) {
 			return
 		}
 	}
-	eventType, _ := raw["type"].(string)
 	switch eventType {
 	case "system":
 		s.handleSystem(raw)
@@ -407,6 +424,46 @@ func (s *session) handleLine(line string) {
 		// only; include subtype when present to keep the message diagnostic.
 		subtype, _ := raw["subtype"].(string)
 		slog.Debug("codebuddy: unrecognized event type", "type", eventType, "subtype", subtype)
+	}
+}
+
+// absorbResumeReplay drops historical transcript events emitted when a
+// session starts with --resume. CodeBuddy replays past assistant text,
+// tool_use/tool_result and a synthetic aggregate result before processing
+// the first user message of the current turn; forwarding them re-renders
+// days-old process cards and replies in the IM.
+//
+// The absorption window ends at whichever SDK signal arrives first:
+//   - system/init after Send(): CodeBuddy emits init at the start of the
+//     real user turn (verified on 2.172.1 and 2.192.0); replay never
+//     contains an init event.
+//   - the synthetic aggregate result (isResumeReplayResult): marks the end
+//     of transcript replay when no init follows.
+//
+// Both boundary events are dropped. Returns true when the event was
+// absorbed and must not be processed further.
+func (s *session) absorbResumeReplay(raw map[string]any, eventType string) bool {
+	if !s.resumeReplayAbsorbing.Load() {
+		return false
+	}
+	if isResumeReplayResult(raw) {
+		s.endResumeReplay("synthetic result", s.resumeReplayDropped.Add(1))
+		return true
+	}
+	if eventType == "system" && resultSubtype(raw) == "init" && s.resumeTurnSent.Load() {
+		s.endResumeReplay("turn init", s.resumeReplayDropped.Load())
+		return false
+	}
+	s.resumeReplayDropped.Add(1)
+	return true
+}
+
+func (s *session) endResumeReplay(boundary string, dropped int64) {
+	if s.resumeReplayAbsorbing.Swap(false) && dropped > 0 {
+		slog.Info("codebuddy: absorbed resume transcript replay",
+			"session_id", s.CurrentSessionID(),
+			"dropped_events", dropped,
+			"boundary", boundary)
 	}
 }
 
@@ -1059,6 +1116,9 @@ func (s *session) Send(prompt string, messageID string, images []core.ImageAttac
 	if !s.alive.Load() {
 		return fmt.Errorf("session process is not running")
 	}
+	// Arm the resume-replay boundary: the next system/init belongs to this
+	// real user turn, not to the startup transcript replay.
+	s.resumeTurnSent.Store(true)
 
 	if isExplicitCompactCommand(prompt) {
 		s.compactPending.Store(true)

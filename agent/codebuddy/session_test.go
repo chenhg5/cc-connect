@@ -847,3 +847,91 @@ func TestHandleResult_DropsResumeTranscriptReplayResult(t *testing.T) {
 		}
 	}
 }
+
+// Regression: on --resume CB replays past assistant text, tool_use,
+// tool_result and a synthetic aggregate result before the first real user
+// turn. Forwarding them re-renders days-old process cards and replies in
+// the IM (observed on the stg-cicd Feishu topic). All replay events must
+// be absorbed; events from the real turn after the boundary pass through.
+func TestHandleLine_ResumeTranscriptReplayEventsAreAbsorbed(t *testing.T) {
+	s := testResumedSessionWithEvents(t, "sid-resume")
+	// Send() has delivered the first real user turn while replay is active.
+	s.resumeTurnSent.Store(true)
+	replay := []string{
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"echo old"}}],"usage":{"input_tokens":8434863,"output_tokens":40802}}}`,
+		`{"type":"user","session_id":"sid-resume","message":{"role":"user","content":[{"type":"tool_result","content":"old output","is_error":false}]}}`,
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"text","text":"days-old reply"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-resume","duration_ms":757151996,"duration_api_ms":0,"num_turns":292,"total_cost_usd":0,"usage":{"input_tokens":8434863,"output_tokens":40802},"permission_denials":[]}`,
+	}
+	for _, line := range replay {
+		s.handleLine(line)
+	}
+	select {
+	case ev := <-s.events:
+		t.Fatalf("resume replay event leaked: %+v", ev)
+	default:
+	}
+	if u := s.GetContextUsage(); u != nil {
+		t.Fatalf("replayed usage leaked: %+v", u)
+	}
+	if s.resumeReplayAbsorbing.Load() {
+		t.Fatal("replay absorption did not end at the synthetic result")
+	}
+
+	live := []string{
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"text","text":"live reply"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"sid-resume","duration_ms":3200,"duration_api_ms":3100,"num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":2},"permission_denials":[]}`,
+	}
+	for _, line := range live {
+		s.handleLine(line)
+	}
+	var gotText, gotResult bool
+	for len(s.events) > 0 {
+		ev := <-s.events
+		switch {
+		case ev.Type == core.EventText && ev.Content == "live reply":
+			gotText = true
+		case ev.Type == core.EventResult && ev.Done && ev.Content == "OK":
+			gotResult = true
+		default:
+			t.Errorf("unexpected live event: %+v", ev)
+		}
+	}
+	if !gotText || !gotResult {
+		t.Fatalf("live turn lost: text=%v result=%v", gotText, gotResult)
+	}
+}
+
+// Regression: on CLI versions that do not emit the synthetic aggregate
+// result, the real turn's system/init (emitted after Send) ends the replay
+// absorption window. Startup init arriving before Send is absorbed.
+func TestHandleLine_ResumeReplayEndsAtRealTurnInit(t *testing.T) {
+	s := testResumedSessionWithEvents(t, "sid-resume")
+	s.handleLine(`{"type":"system","subtype":"init","session_id":"sid-resume","model":"hy4flash"}`)
+	s.handleLine(`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}]}}`)
+	select {
+	case ev := <-s.events:
+		t.Fatalf("startup replay event leaked: %+v", ev)
+	default:
+	}
+
+	s.resumeTurnSent.Store(true)
+	s.handleLine(`{"type":"system","subtype":"init","session_id":"sid-resume","model":"hy4flash"}`)
+	s.handleLine(`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"text","text":"fresh answer"}]}}`)
+	if s.resumeReplayAbsorbing.Load() {
+		t.Fatal("replay absorption did not end at the real turn init")
+	}
+	establish := <-s.events
+	if establish.Type != core.EventText || establish.SessionID != "sid-resume" {
+		t.Fatalf("first live event = %+v, want session established EventText", establish)
+	}
+	answer := <-s.events
+	if answer.Type != core.EventText || answer.Content != "fresh answer" {
+		t.Fatalf("second live event = %+v, want fresh answer", answer)
+	}
+	select {
+	case ev := <-s.events:
+		t.Fatalf("unexpected extra event: %+v", ev)
+	default:
+	}
+}

@@ -46,3 +46,13 @@ func testSessionWithID(t *testing.T, sessionID string, latchMain bool) *session 
 	}
 	return s
 }
+
+// testResumedSessionWithEvents mirrors newSession on --resume: the main id
+// is latched and transcript-replay absorption is active.
+func testResumedSessionWithEvents(t *testing.T, sessionID string) *session {
+	t.Helper()
+	s := testSessionWithEventsAndID(t, sessionID)
+	s.resumeSession = true
+	s.resumeReplayAbsorbing.Store(true)
+	return s
+}
