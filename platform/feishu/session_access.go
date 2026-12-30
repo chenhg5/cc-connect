@@ -34,3 +34,30 @@ func sessionKeyInChat(key, platform, chatID string) bool {
 	parts := strings.SplitN(key, ":", 3)
 	return len(parts) >= 2 && parts[0] == platform && parts[1] == chatID
 }
+
+// SessionShareScope uses the provider's original chat and thread metadata.
+// Thread isolation affects ordinary session keys, so a key alone cannot
+// authorize a topic. Card callbacks never carry shareSource.
+func (p *Platform) SessionShareScope(msg *core.Message) (core.SessionShareScope, bool) {
+	rc, ok := msg.ReplyCtx.(replyContext)
+	if !ok || msg.UserID == "" || !sessionKeyInChat(msg.SessionKey, p.Name(), rc.chatID) ||
+		rc.sessionKey != msg.SessionKey {
+		return core.SessionShareScope{}, false
+	}
+	switch rc.shareSource {
+	case "p2p":
+		if p.SessionIsShared(msg.SessionKey) {
+			return core.SessionShareScope{}, false
+		}
+		return core.SessionShareScope{Direct: true, ReplyCtx: rc, SentAtMs: rc.shareSentAtMs}, true
+	case "group":
+		rc.shareReply = true
+		audience := rc.chatID
+		if rc.shareParent != "" {
+			audience += ":topic:" + rc.shareParent
+		}
+		return core.SessionShareScope{Audience: audience, ReplyCtx: rc, SentAtMs: rc.shareSentAtMs}, true
+	default:
+		return core.SessionShareScope{}, false
+	}
+}

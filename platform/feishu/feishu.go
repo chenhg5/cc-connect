@@ -130,7 +130,11 @@ type replyContext struct {
 	chatID              string
 	sessionKey          string
 	bootstrapThread     bool
-	admittedBeforeAsync bool // original create_time passed ingress ordering before media download
+	shareSource         string // authenticated original text message: p2p or group
+	shareParent         string // exact thread root for session sharing
+	shareSentAtMs       int64  // original provider timestamp, before media or batching adjustments
+	shareReply          bool   // use the authorized source scope for output
+	admittedBeforeAsync bool   // original create_time passed ingress ordering before media download
 	strictTokens        []*core.InboundAdmission
 	strictStage         *strictStageLease
 	receiptEmoji        string // persistent reaction owned by the accepted-message callback
@@ -2667,6 +2671,13 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 
 	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload}
+	if msgType == "text" && senderType == "user" && chatID != "" && messageID != "" {
+		if chatType == "p2p" || chatType == "group" && (stringValue(msg.ThreadId) == "" || threadRootID(msg) != "") {
+			rctx.shareSource = chatType
+			rctx.shareSentAtMs = createTimeMs
+			rctx.shareParent = threadRootID(msg)
+		}
+	}
 	if strictToken != nil {
 		rctx.strictTokens = []*core.InboundAdmission{strictToken}
 	}
@@ -5450,6 +5461,9 @@ func (p *Platform) shouldReplyInThread(rc replyContext) bool {
 	if rc.messageID == "" {
 		return false
 	}
+	if rc.shareReply {
+		return rc.shareParent != ""
+	}
 	return p.threadIsolation && isThreadSessionKey(rc.sessionKey)
 }
 
@@ -5458,7 +5472,7 @@ func (p *Platform) shouldUseThreadOrReplyAPI(rc replyContext) bool {
 	if rc.messageID == "" {
 		return false
 	}
-	return !p.noReplyToTrigger
+	return rc.shareReply && rc.shareParent != "" || !p.noReplyToTrigger
 }
 
 func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, msgType, content string) error {

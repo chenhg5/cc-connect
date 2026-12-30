@@ -398,6 +398,9 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	sessionSharesMu sync.Mutex
+	sessionShares   map[sessionShareActor]sessionShare
+
 	permissionReview      atomic.Pointer[permissionReviewPolicy]
 	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
 	runtimeConfigGen      atomic.Uint64
@@ -738,11 +741,12 @@ type interactiveState struct {
 	// /bg lane context. laneKey/baseSessionKey are set once per turn from the
 	// SessionManager lane bucket; background is toggled by /bg and /fg while the
 	// turn goroutine keeps running (guarded by mu).
-	laneKey         string
-	laneID          int
-	baseSessionKey  string
-	background      atomic.Bool
-	currentQuestion string
+	laneKey           string
+	laneID            int
+	baseSessionKey    string
+	sharedSessionTurn bool // keep follow-up replies in the approved source
+	background        atomic.Bool
+	currentQuestion   string
 	// completionDelivered suppresses the second delivery of an EventError +
 	// terminal EventResult pair for the same turn. stoppedByUser makes
 	// /bg stop authoritative: the cancelled turn must not deliver again or
@@ -4216,8 +4220,11 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 	// startup but still find no state to queue into.
 	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
 	var lockGen uint64
-	if gen, locked := session.TryLock(); locked {
+	if gen, sharedBusy := session.tryLockTurn(false); gen != 0 {
 		lockGen = gen
+	} else if sharedBusy {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
 	} else {
 		// The session was picked in the web UI and made active (/switch)
 		// while its web turn runs. That turn drains only its own key, so a
@@ -4957,6 +4964,15 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	// A platform callback carries its own reply context. Use the original
+	// topic context for follow-up questions and confirmations in a share.
+	state.mu.Lock()
+	if state.sharedSessionTurn {
+		copy := *msg
+		copy.ReplyCtx = state.replyCtx
+		msg = &copy
+	}
+	state.mu.Unlock()
 	if !backgroundFallback && requestID == "" && (msg.IsPermissionResponse || isQuestion) {
 		if others := e.pendingPermissionStates(iKey, msg.SessionKey); len(others) > 0 {
 			if isQuestion {
@@ -5606,7 +5622,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	if agent != e.agent {
 		agentOverride = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey)
+	sharedTurn := strings.HasSuffix(interactiveKey, sharedSideRunMarker+session.ID)
+	if sharedTurn {
+		// Close the one-shot process before the deferred unlock. The next
+		// direct turn must resume the updated transcript from disk.
+		defer func() {
+			err := e.cleanupInteractiveStateWithPolicy(interactiveKey, false)
+			id := session.GetAgentSessionID()
+			if err != nil || e.hasUnsafeResume(interactiveKey, id) {
+				e.markUnsafeResumeID(sessionOwnerKey, id)
+			}
+		}()
+	}
+	state := e.getOrCreateInteractiveStateWithResumePolicy(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, !sharedTurn, msg.shareTranscript)
 	if state == nil {
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
@@ -5617,7 +5645,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// when the chat uses /bg, so they must never be muted as "background",
 	// marked interrupted, or attributed to a lane on cleanup.
 	sideRun := strings.HasSuffix(interactiveKey, "#cron:"+session.ID) || strings.HasSuffix(interactiveKey, "#timer:"+session.ID) ||
-		strings.HasSuffix(interactiveKey, webSideRunMarker+session.ID)
+		strings.HasSuffix(interactiveKey, webSideRunMarker+session.ID) || sharedTurn
 	laneBackground := false
 	laneID := 0
 	if !sideRun {
@@ -5634,11 +5662,18 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	state.laneID = laneID
 	state.baseSessionKey = msg.SessionKey
+	state.sharedSessionTurn = sharedTurn
 	state.currentQuestion = truncateLaneQuestion(msg.Content)
 	state.completionDelivered = false
 	state.stoppedByUser = false
 	state.mu.Unlock()
 	state.background.Store(laneBackground)
+
+	if sharedTurn && state.agentSession == nil {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionShareUnavailable))
+		return
+	}
 
 	if !sideRun && state.startErr != nil && session.GetAgentSessionID() != "" && supportsResumeChoices(p) && msg.UserID != "" {
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
@@ -5811,6 +5846,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+	if sharedTurn {
+		return
+	}
 	// A dead-process watchdog may have broken this generation and started a
 	// replacement turn while the old foreground was still unwinding. Its late
 	// completion must not drain or alter the replacement's queue.
@@ -6047,11 +6085,11 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // sessionOwnerKey is the SessionManager active bucket that supplied session;
 // it can differ from both sessionKey and ccSessionKey in multi-workspace mode.
 func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string) *interactiveState {
-	return e.getOrCreateInteractiveStateWithResumePolicy(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, true)
+	return e.getOrCreateInteractiveStateWithResumePolicy(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, true, "")
 }
 
 // Native goal operations must preserve the saved thread when resuming fails.
-func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string, allowFresh bool) *interactiveState {
+func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string, allowFresh bool, expectedTranscript string) *interactiveState {
 	// /stop removes the state from the map immediately but tears the process
 	// down in the background. Wait that teardown out *before* taking the lock:
 	// spawning now would start a second process on the same agent session ID
@@ -6080,10 +6118,11 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// One-off cron/timer sessions are side sessions, not the active chat.
 	isSideRun := strings.HasSuffix(sessionKey, "#cron:"+session.ID) ||
 		strings.HasSuffix(sessionKey, "#timer:"+session.ID) ||
-		strings.HasSuffix(sessionKey, webSideRunMarker+session.ID)
-	if !isSideRun {
+		strings.HasSuffix(sessionKey, webSideRunMarker+session.ID) ||
+		strings.HasSuffix(sessionKey, sharedSideRunMarker+session.ID)
+	if !isSideRun || expectedTranscript != "" {
 		activeID := sessions.ActiveSessionID(sessionOwnerKey)
-		if activeID != "" && activeID != session.ID {
+		if activeID != session.ID && (activeID != "" || expectedTranscript != "") {
 			slog.Info("discarding message for retired session", "session_key", sessionOwnerKey, "retired_session", session.ID)
 			return nil
 		}
@@ -6092,6 +6131,9 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	state, ok := e.interactiveStates[sessionKey]
 	adoptionSource := state
 	wantID := session.GetAgentSessionID()
+	if expectedTranscript != "" && wantID != expectedTranscript {
+		return nil
+	}
 	currentID := ""
 	if state != nil && state.agentSession != nil {
 		currentID = state.agentSession.CurrentSessionID()
@@ -6225,6 +6267,9 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// is unbound, force a fresh start instead of attaching to whichever CLI
 	// conversation happens to be "latest" in this workspace.
 	startSessionID := session.GetAgentSessionID()
+	if expectedTranscript != "" && startSessionID != expectedTranscript {
+		return nil
+	}
 	// Cross-project session leakage guard (issue #599): if a session ID was
 	// inherited from a different project's workspace (e.g. another
 	// cc-connect project that happens to share a Session row), the agent
@@ -10230,6 +10275,7 @@ var builtinCommands = []struct {
 }{
 	{[]string{"new"}, "new"},
 	{[]string{"list", "sessions"}, "list"},
+	{[]string{"session-share"}, "session-share"},
 	{[]string{"switch"}, "switch"},
 	{[]string{"name", "rename"}, "name"},
 	{[]string{"current"}, "current"},
@@ -10302,10 +10348,11 @@ func isCanonicalBuiltinCommand(name string) bool {
 // short, common words, and an exact custom command or agent skill with the
 // same name must remain reachable via the canonical full name.
 var exactOnlyBuiltinNames = map[string]struct{}{
-	"background": {},
-	"bg":         {},
-	"foreground": {},
-	"fg":         {},
+	"session-share": {},
+	"background":    {},
+	"bg":            {},
+	"foreground":    {},
+	"fg":            {},
 }
 
 // matchBuiltinCommand is matchPrefix for the builtin table with exact-only
@@ -10346,6 +10393,11 @@ func matchBuiltinCommand(input string) string {
 // Disabled deployments release all four names in chats without prior lanes.
 // Existing conversations retain their management and recovery commands.
 func (e *Engine) resolveBuiltinCommandID(p Platform, msg *Message, cmd string) string {
+	if cmd == "session-share" {
+		if _, ok := p.(SessionSharePlatform); !ok {
+			return ""
+		}
+	}
 	if !e.backgroundCommandsAvailableForChat(msg) {
 		switch cmd {
 		case "bg", "background", "fg", "foreground":
@@ -11208,6 +11260,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		go e.cmdGoal(p, msg, args)
 	case "new":
 		e.cmdNew(p, msg, args)
+	case "session-share":
+		e.cmdSessionShare(p, msg, raw)
 	case "list":
 		e.cmdList(p, msg, args)
 	case "switch":

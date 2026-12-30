@@ -107,6 +107,7 @@ type Session struct {
 	mu                 sync.Mutex `json:"-"`
 	busy               bool       `json:"-"`
 	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
+	sharedTurn         bool       // a shared turn holds this lock through agent teardown
 	lockGen            uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
 	goalStopGeneration uint64     // invalidates Goal commands that began before /stop
 }
@@ -130,15 +131,23 @@ func (s *Session) GetResumeGoal() bool {
 // next turn. A gen of 0 bypasses the check (legacy escape hatch).
 // (custom 2026-09-12: busy stale-lock self-heal)
 func (s *Session) TryLock() (uint64, bool) {
+	gen, _ := s.tryLockTurn(false)
+	return gen, gen != 0
+}
+
+// tryLockTurn reports whether a failed acquisition found a shared turn. An
+// ordinary prompt must not queue behind a shared turn, which has no queue.
+func (s *Session) tryLockTurn(shared bool) (gen uint64, sharedBusy bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.busy {
-		return 0, false
+		return 0, s.sharedTurn
 	}
 	s.busy = true
+	s.sharedTurn = shared
 	s.busySince = time.Now()
 	s.lockGen++
-	return s.lockGen, true
+	return s.lockGen, false
 }
 
 // Busy reports whether the session is currently locked for an in-flight turn.
@@ -180,6 +189,7 @@ func (s *Session) unlock(update bool, gen uint64) {
 		return
 	}
 	s.busy = false
+	s.sharedTurn = false
 	s.busySince = time.Time{}
 	if update {
 		s.UpdatedAt = time.Now()
@@ -210,7 +220,7 @@ func (s *Session) busyLockSnapshot() (uint64, time.Time) {
 func (s *Session) breakStaleLockIfGeneration(maxHeld time.Duration, expected uint64) (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.busy || s.busySince.IsZero() || (expected != 0 && s.lockGen != expected) {
+	if !s.busy || s.sharedTurn || s.busySince.IsZero() || (expected != 0 && s.lockGen != expected) {
 		return time.Time{}, false
 	}
 	if time.Since(s.busySince) > maxHeld {
