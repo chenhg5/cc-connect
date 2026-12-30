@@ -194,3 +194,188 @@ func TestWorkflowSubagentsBaselineRunRecordResumeAndSymlinkGuard(t *testing.T) {
 		t.Fatal("wf.close did not return promptly")
 	}
 }
+
+func TestWorkflowSubagentsSyncNowSerializesEvents(t *testing.T) {
+	project := t.TempDir()
+	transcript := filepath.Join(project, "sess-sync.jsonl")
+	writeWorkflowTestFile(t, transcript, `{"type":"user"}`+"\n")
+	runDir := filepath.Join(workflowSubagentsDir(transcript), "workflows", "wf_sync")
+	writeWorkflowTestFile(t, filepath.Join(runDir, "journal.jsonl"),
+		`{"type":"started","agentId":"s1","role":"Race Check"}`+"\n")
+	writeWorkflowTestFile(t, filepath.Join(runDir, "agent-s1.jsonl"),
+		`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"step-1"}]}}`+"\n")
+
+	var mu sync.Mutex
+	var phases []core.SubagentPhase
+	firstStartEntered := make(chan struct{})
+	releaseFirstStart := make(chan struct{})
+	var once sync.Once
+	emit := func(ev core.Event) {
+		if ev.Type != core.EventSubagent || ev.Subagent == nil {
+			return
+		}
+		if ev.Subagent.Phase == core.SubagentStarted {
+			once.Do(func() {
+				close(firstStartEntered)
+				<-releaseFirstStart
+			})
+		}
+		mu.Lock()
+		phases = append(phases, ev.Subagent.Phase)
+		mu.Unlock()
+	}
+
+	wf := newClaudeWorkflowSubagents(context.Background(), func() string { return transcript }, nil, false, emit)
+	defer wf.close()
+
+	wf.pollSoon()
+	select {
+	case <-firstStartEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first SubagentStarted emit")
+	}
+
+	writeWorkflowTestFile(t, filepath.Join(project, "sess-sync", "workflows", "wf_sync.json"),
+		`{"status":"completed","agentCount":1}`)
+	syncDone := make(chan struct{})
+	go func() {
+		wf.syncNow()
+		close(syncDone)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseFirstStart)
+
+	select {
+	case <-syncDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("syncNow did not finish promptly")
+	}
+
+	mu.Lock()
+	got := append([]core.SubagentPhase(nil), phases...)
+	mu.Unlock()
+	if len(got) != 3 ||
+		got[0] != core.SubagentStarted ||
+		got[1] != core.SubagentStep ||
+		got[2] != core.SubagentFinished {
+		t.Fatalf("out-of-order phases = %v, want [started step finished]", got)
+	}
+}
+
+func TestWorkflowSubagentsLargeFilesBaselineAndEOF(t *testing.T) {
+	project := t.TempDir()
+	transcript := filepath.Join(project, "sess-big.jsonl")
+	writeWorkflowTestFile(t, transcript, `{"type":"user"}`+"\n")
+
+	pad := strings.Repeat("x", 64*1024)
+	buildBigAgentLines := func(label string, count int) string {
+		var sb strings.Builder
+		for i := 0; i < count; i++ {
+			sb.WriteString(`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"`)
+			sb.WriteString(label)
+			sb.WriteString("-")
+			sb.WriteString(pad)
+			sb.WriteString(`"}]}}`)
+			sb.WriteString("\n")
+		}
+		sb.WriteString(`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"FINAL_`)
+		sb.WriteString(label)
+		sb.WriteString(`"}]}}`)
+		sb.WriteString("\n")
+		return sb.String()
+	}
+
+	oldRun := filepath.Join(workflowSubagentsDir(transcript), "workflows", "wf_big_old")
+	var oldJournal strings.Builder
+	for i := 0; i < 6; i++ {
+		oldJournal.WriteString(`{"type":"note","pad":"`)
+		oldJournal.WriteString(pad)
+		oldJournal.WriteString(`"}`)
+		oldJournal.WriteString("\n")
+	}
+	oldJournal.WriteString(`{"type":"started","agentId":"oldbig"}` + "\n")
+	writeWorkflowTestFile(t, filepath.Join(oldRun, "journal.jsonl"), oldJournal.String())
+	writeWorkflowTestFile(t, filepath.Join(oldRun, "agent-oldbig.jsonl"), buildBigAgentLines("OLD", 5))
+	writeWorkflowTestFile(t, filepath.Join(project, "sess-big", "workflows", "wf_big_old.json"),
+		`{"status":"completed","agentCount":1}`)
+
+	mu, events, emit := collectWorkflowTestEvents()
+	wf := newClaudeWorkflowSubagents(context.Background(), func() string { return transcript }, nil, true, emit)
+	defer wf.close()
+	wf.syncNow()
+
+	mu.Lock()
+	if len(*events) != 0 {
+		t.Fatalf("large pre-resume workflow replayed %d events after baseline", len(*events))
+	}
+	mu.Unlock()
+
+	liveRun := filepath.Join(workflowSubagentsDir(transcript), "workflows", "wf_big_live")
+	writeWorkflowTestFile(t, filepath.Join(liveRun, "journal.jsonl"), `{"type":"started","agentId":"biglive","role":"Big Live"}`+"\n")
+	writeWorkflowTestFile(t, filepath.Join(liveRun, "agent-biglive.jsonl"), buildBigAgentLines("LIVE", 5))
+	writeWorkflowTestFile(t, filepath.Join(project, "sess-big", "workflows", "wf_big_live.json"),
+		`{"status":"completed","agentCount":1}`)
+
+	wf.mu.Lock()
+	chunkEvents, chunkActive, chunkHasMore := wf.pollLocked(false)
+	wf.mu.Unlock()
+	if !chunkActive || !chunkHasMore {
+		t.Fatalf("expected active=true and hasMore=true after first 256 KiB chunk, got active=%t hasMore=%t", chunkActive, chunkHasMore)
+	}
+	var sawChunkStart bool
+	for _, ev := range chunkEvents {
+		if ev.Subagent == nil {
+			continue
+		}
+		if ev.Subagent.Phase == core.SubagentStarted {
+			sawChunkStart = true
+		}
+		if ev.Subagent.Phase == core.SubagentFinished {
+			t.Fatalf("SubagentFinished emitted prematurely before EOF: %+v", ev.Subagent)
+		}
+	}
+	if !sawChunkStart {
+		t.Fatalf("expected SubagentStarted in first chunk, got %+v", chunkEvents)
+	}
+
+	wf.syncNow()
+	mu.Lock()
+	snap := append([]core.Event(nil), (*events)...)
+	mu.Unlock()
+	var finished *core.SubagentEvent
+	var sawFinalStep bool
+	for _, ev := range snap {
+		if ev.Subagent == nil {
+			continue
+		}
+		if ev.Subagent.ID == "wf:wf_big_old:oldbig" {
+			t.Fatalf("pre-resume large agent leaked event: %+v", ev.Subagent)
+		}
+		if ev.Subagent.Phase == core.SubagentStep && ev.Subagent.Step.Text == "FINAL_LIVE" {
+			sawFinalStep = true
+		}
+		if ev.Subagent.Phase == core.SubagentFinished && ev.Subagent.ID == "wf:wf_big_live:biglive" {
+			finished = ev.Subagent
+		}
+	}
+	if !sawFinalStep || finished == nil || finished.Summary != "FINAL_LIVE" {
+		t.Fatalf("expected FINAL_LIVE step and summary, sawFinalStep=%t finished=%+v", sawFinalStep, finished)
+	}
+
+	lateRun := filepath.Join(workflowSubagentsDir(transcript), "workflows", "wf_meta_late")
+	writeWorkflowTestFile(t, filepath.Join(lateRun, "journal.jsonl"), `{"type":"started","agentId":"m1"}`+"\n")
+	wf.syncNow()
+	writeWorkflowTestFile(t, filepath.Join(lateRun, "agent-m1.meta.json"), `{"agentType":"auditor","description":"Late Meta"}`)
+	wf.mu.Lock()
+	run := wf.runs["wf_meta_late"]
+	if run == nil || run.agents["m1"] == nil {
+		wf.mu.Unlock()
+		t.Fatal("expected wf_meta_late/m1 to be tracked")
+	}
+	wf.loadAgentMetaLocked(lateRun, run.agents["m1"])
+	gotTitle, gotKind := run.agents["m1"].title, run.agents["m1"].kind
+	wf.mu.Unlock()
+	if gotTitle != "Late Meta" || gotKind != "auditor" {
+		t.Fatalf("meta retry failed: title=%q kind=%q", gotTitle, gotKind)
+	}
+}

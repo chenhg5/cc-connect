@@ -21,6 +21,7 @@ const (
 	claudeWorkflowMaxReadBytes       = 256 * 1024
 	claudeWorkflowMaxPartialBytes    = 2 * 1024 * 1024
 	claudeWorkflowMaxTrackedAgents   = 256
+	claudeWorkflowMaxDrainChunks     = 64
 )
 
 type claudeWorkflowTailer struct {
@@ -78,6 +79,7 @@ type claudeWorkflowSubagents struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
 	notify    chan struct{}
+	syncReq   chan chan struct{}
 	closeOnce sync.Once
 
 	mu           sync.Mutex
@@ -106,6 +108,7 @@ func newClaudeWorkflowSubagents(
 		cancel:          cancel,
 		done:            make(chan struct{}),
 		notify:          make(chan struct{}, 1),
+		syncReq:         make(chan chan struct{}),
 		runs:            make(map[string]*claudeWorkflowRun),
 	}
 	if resumed {
@@ -138,8 +141,25 @@ func (wf *claudeWorkflowSubagents) run() {
 		select {
 		case <-wf.ctx.Done():
 			return
+		case done := <-wf.syncReq:
+			var active bool
+			for i := 0; i < claudeWorkflowMaxDrainChunks; i++ {
+				events, runActive, hasMore := wf.poll()
+				active = runActive
+				wf.emitAll(events)
+				if !hasMore || wf.ctx.Err() != nil {
+					break
+				}
+			}
+			close(done)
+			if active {
+				interval = claudeWorkflowActivePollInterval
+			} else {
+				interval = claudeWorkflowIdlePollInterval
+			}
+			resetTimer(interval)
 		case <-wf.notify:
-			events, active := wf.poll()
+			events, active, _ := wf.poll()
 			wf.emitAll(events)
 			if active {
 				interval = claudeWorkflowActivePollInterval
@@ -148,7 +168,7 @@ func (wf *claudeWorkflowSubagents) run() {
 			}
 			resetTimer(interval)
 		case <-timer.C:
-			events, active := wf.poll()
+			events, active, _ := wf.poll()
 			wf.emitAll(events)
 			if active {
 				interval = claudeWorkflowActivePollInterval
@@ -171,11 +191,19 @@ func (wf *claudeWorkflowSubagents) pollSoon() {
 }
 
 func (wf *claudeWorkflowSubagents) syncNow() {
-	if wf == nil {
+	if wf == nil || wf.ctx.Err() != nil {
 		return
 	}
-	events, _ := wf.poll()
-	wf.emitAll(events)
+	done := make(chan struct{})
+	select {
+	case wf.syncReq <- done:
+	case <-wf.ctx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-wf.ctx.Done():
+	}
 }
 
 func (wf *claudeWorkflowSubagents) close() {
@@ -200,7 +228,7 @@ func (wf *claudeWorkflowSubagents) emitAll(events []core.Event) {
 	}
 }
 
-func (wf *claudeWorkflowSubagents) poll() ([]core.Event, bool) {
+func (wf *claudeWorkflowSubagents) poll() ([]core.Event, bool, bool) {
 	wf.mu.Lock()
 	defer wf.mu.Unlock()
 	return wf.pollLocked(false)
@@ -258,43 +286,70 @@ func readConfinedFileCapped(dirPath, fileName string, maxBytes int64) ([]byte, b
 	return data, true
 }
 
-func (t *claudeWorkflowTailer) readNewLines(dirPath, fileName string) [][]byte {
+func (t *claudeWorkflowTailer) seekToEnd(dirPath, fileName string) {
 	if !safeWorkflowEntryName(fileName) {
-		return nil
+		return
 	}
 	fullPath := filepath.Join(dirPath, fileName)
 	if !isRegularNoSymlink(fullPath) {
-		return nil
+		return
 	}
 	root, err := os.OpenRoot(dirPath)
 	if err != nil {
-		return nil
+		return
 	}
 	defer root.Close()
 	f, err := root.Open(fileName)
 	if err != nil {
-		return nil
+		return
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return nil
+		return
+	}
+	t.offset = info.Size()
+	t.partial = ""
+}
+
+func (t *claudeWorkflowTailer) readNewLines(dirPath, fileName string) ([][]byte, bool) {
+	if !safeWorkflowEntryName(fileName) {
+		return nil, false
+	}
+	fullPath := filepath.Join(dirPath, fileName)
+	if !isRegularNoSymlink(fullPath) {
+		return nil, false
+	}
+	root, err := os.OpenRoot(dirPath)
+	if err != nil {
+		return nil, false
+	}
+	defer root.Close()
+	f, err := root.Open(fileName)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
 	}
 	if info.Size() < t.offset {
 		t.offset = 0
 		t.partial = ""
 	}
 	if info.Size() == t.offset {
-		return nil
+		return nil, false
 	}
 	if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
-		return nil
+		return nil, false
 	}
 	chunk, err := io.ReadAll(io.LimitReader(f, claudeWorkflowMaxReadBytes))
 	if err != nil || len(chunk) == 0 {
-		return nil
+		return nil, false
 	}
 	t.offset += int64(len(chunk))
+	hasMore := t.offset < info.Size()
 	data := t.partial + string(chunk)
 	var lines [][]byte
 	for {
@@ -312,31 +367,32 @@ func (t *claudeWorkflowTailer) readNewLines(dirPath, fileName string) [][]byte {
 	if len(t.partial) > claudeWorkflowMaxPartialBytes {
 		t.partial = ""
 	}
-	return lines
+	return lines, hasMore
 }
 
-func (wf *claudeWorkflowSubagents) pollLocked(suppressEmit bool) ([]core.Event, bool) {
+func (wf *claudeWorkflowSubagents) pollLocked(suppressEmit bool) ([]core.Event, bool, bool) {
 	if wf.transcriptPath == nil {
-		return nil, false
+		return nil, false, false
 	}
 	transcript := wf.transcriptPath()
 	if transcript == "" {
-		return nil, false
+		return nil, false, false
 	}
 	sessionDir := strings.TrimSuffix(transcript, ".jsonl")
 	wfRoot := filepath.Join(workflowSubagentsDir(transcript), "workflows")
 	recordsDir := filepath.Join(sessionDir, "workflows")
 	if !isDirNoSymlink(wfRoot) {
-		return nil, false
+		return nil, false, false
 	}
 	entries, err := os.ReadDir(wfRoot)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	var events []core.Event
 	var active bool
+	var anyHasMore bool
 	for _, entry := range entries {
 		runName := entry.Name()
 		if !safeWorkflowEntryName(runName) {
@@ -355,13 +411,16 @@ func (wf *claudeWorkflowSubagents) pollLocked(suppressEmit bool) ([]core.Event, 
 			wf.runs[runName] = run
 			wf.runOrder = append(wf.runOrder, runName)
 		}
-		runEvents, runActive := wf.pollRunLocked(run, runDir, recordsDir, suppressEmit)
+		runEvents, runActive, runHasMore := wf.pollRunLocked(run, runDir, recordsDir, suppressEmit)
 		events = append(events, runEvents...)
 		if runActive {
 			active = true
 		}
+		if runHasMore {
+			anyHasMore = true
+		}
 	}
-	return events, active
+	return events, active, anyHasMore
 }
 
 func (wf *claudeWorkflowSubagents) ensureAgentLocked(run *claudeWorkflowRun, agentID string) *claudeWorkflowAgent {
@@ -415,11 +474,11 @@ func (wf *claudeWorkflowSubagents) loadAgentMetaLocked(runDir string, ag *claude
 	if ag.metaLoaded {
 		return
 	}
-	ag.metaLoaded = true
 	data, ok := readConfinedFileCapped(runDir, "agent-"+ag.agentID+".meta.json", 64*1024)
 	if !ok {
 		return
 	}
+	ag.metaLoaded = true
 	var meta map[string]any
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return
@@ -440,54 +499,66 @@ func (wf *claudeWorkflowSubagents) pollRunLocked(
 	runDir string,
 	recordsDir string,
 	suppressEmit bool,
-) ([]core.Event, bool) {
+) ([]core.Event, bool, bool) {
 	var events []core.Event
 	reopenedAgents := make(map[string]bool)
 
-	for _, line := range run.journalTail.readNewLines(runDir, "journal.jsonl") {
-		var rec map[string]any
-		if err := json.Unmarshal(line, &rec); err != nil {
-			continue
-		}
-		evType := strings.ToLower(firstNonEmptyStr(rec, "type", "event"))
-		agentID := firstNonEmptyStr(rec, "agentId", "agent_id")
-		if evType == "started" {
-			run.journalStarted++
-		}
-		if agentID == "" {
-			continue
-		}
-		ag := wf.ensureAgentLocked(run, agentID)
-		if ag == nil {
-			continue
-		}
-		wf.loadAgentMetaLocked(runDir, ag)
-		if ag.title == "" {
-			ag.title = firstNonEmptyStr(rec, "description", "title", "role", "name")
-		}
-		if v := firstNonEmptyStr(rec, "agentType", "agent_type", "subagent_type"); v != "" {
-			ag.kind = v
-		}
-		if v := firstNonEmptyStr(rec, "prompt"); v != "" && ag.prompt == "" {
-			ag.prompt = v
-		}
-		switch evType {
-		case "started":
-			if ag.finished {
-				ag.finished = false
-				ag.terminalState = ""
-				ag.terminalNote = ""
-				ag.emittedStart = false
-				reopenedAgents[agentID] = true
-				run.finalized = false
+	maxJournalChunks := 1
+	if suppressEmit {
+		maxJournalChunks = claudeWorkflowMaxDrainChunks
+	}
+	journalHasMore := false
+	for i := 0; i < maxJournalChunks; i++ {
+		journalLines, more := run.journalTail.readNewLines(runDir, "journal.jsonl")
+		journalHasMore = more
+		for _, line := range journalLines {
+			var rec map[string]any
+			if err := json.Unmarshal(line, &rec); err != nil {
+				continue
 			}
-			ag.started = true
-		case "completed", "done", "failed", "error", "killed", "cancelled", "canceled":
-			ag.terminalState = normalizeTaskStatus(evType)
-			if s := firstNonEmptyStr(rec, "status"); s != "" {
-				ag.terminalState = normalizeTaskStatus(s)
+			evType := strings.ToLower(firstNonEmptyStr(rec, "type", "event"))
+			agentID := firstNonEmptyStr(rec, "agentId", "agent_id")
+			if evType == "started" {
+				run.journalStarted++
 			}
-			ag.terminalNote = firstNonEmptyStr(rec, "summary", "error")
+			if agentID == "" {
+				continue
+			}
+			ag := wf.ensureAgentLocked(run, agentID)
+			if ag == nil {
+				continue
+			}
+			wf.loadAgentMetaLocked(runDir, ag)
+			if ag.title == "" {
+				ag.title = firstNonEmptyStr(rec, "description", "title", "role", "name")
+			}
+			if v := firstNonEmptyStr(rec, "agentType", "agent_type", "subagent_type"); v != "" {
+				ag.kind = v
+			}
+			if v := firstNonEmptyStr(rec, "prompt"); v != "" && ag.prompt == "" {
+				ag.prompt = v
+			}
+			switch evType {
+			case "started":
+				if ag.finished {
+					ag.finished = false
+					ag.terminalState = ""
+					ag.terminalNote = ""
+					ag.emittedStart = false
+					reopenedAgents[agentID] = true
+					run.finalized = false
+				}
+				ag.started = true
+			case "completed", "done", "failed", "error", "killed", "cancelled", "canceled":
+				ag.terminalState = normalizeTaskStatus(evType)
+				if s := firstNonEmptyStr(rec, "status"); s != "" {
+					ag.terminalState = normalizeTaskStatus(s)
+				}
+				ag.terminalNote = firstNonEmptyStr(rec, "summary", "error")
+			}
+		}
+		if !more {
+			break
 		}
 	}
 
@@ -524,6 +595,7 @@ func (wf *claudeWorkflowSubagents) pollRunLocked(
 		run.finalized = false
 	}
 
+	anyHasMore := journalHasMore
 	for _, agentID := range run.agentOrder {
 		ag := run.agents[agentID]
 		if ag == nil {
@@ -532,7 +604,23 @@ func (wf *claudeWorkflowSubagents) pollRunLocked(
 		if wf.isStreamTracked != nil && wf.isStreamTracked(agentID) {
 			continue
 		}
-		newLines := ag.tail.readNewLines(runDir, "agent-"+agentID+".jsonl")
+		if suppressEmit {
+			ag.tail.seekToEnd(runDir, "agent-"+agentID+".jsonl")
+			ag.promptEmitted = true
+			if runComplete || ag.terminalState != "" {
+				ag.started = true
+				ag.emittedStart = true
+				ag.finished = true
+			} else {
+				ag.started = false
+				ag.emittedStart = false
+			}
+			continue
+		}
+		newLines, hasMore := ag.tail.readNewLines(runDir, "agent-"+agentID+".jsonl")
+		if hasMore {
+			anyHasMore = true
+		}
 		if len(newLines) > 0 && ag.finished && !runComplete {
 			ag.finished = false
 			ag.terminalState = ""
@@ -561,19 +649,6 @@ func (wf *claudeWorkflowSubagents) pollRunLocked(
 			}
 		}
 
-		if suppressEmit {
-			ag.promptEmitted = true
-			if runComplete || ag.terminalState != "" {
-				ag.started = true
-				ag.emittedStart = true
-				ag.finished = true
-			} else {
-				ag.started = false
-				ag.emittedStart = false
-			}
-			continue
-		}
-
 		if !ag.emittedStart && (ag.started || len(newLines) > 0 || reopenedAgents[agentID]) {
 			ag.started = true
 			ag.emittedStart = true
@@ -596,9 +671,11 @@ func (wf *claudeWorkflowSubagents) pollRunLocked(
 			}))
 		}
 
-		events = append(events, parsedSteps...)
-
 		if !ag.finished && ag.emittedStart {
+			events = append(events, parsedSteps...)
+		}
+
+		if !ag.finished && ag.emittedStart && !hasMore && !journalHasMore {
 			if ag.terminalState != "" {
 				ag.finished = true
 				summary := ag.terminalNote
@@ -623,10 +700,12 @@ func (wf *claudeWorkflowSubagents) pollRunLocked(
 		}
 	}
 
-	if runComplete {
+	if runComplete && !anyHasMore {
 		run.finalized = true
+	} else {
+		run.finalized = false
 	}
-	return events, !run.finalized
+	return events, !run.finalized || anyHasMore, anyHasMore
 }
 
 func workflowSubagentEvent(ev core.SubagentEvent) core.Event {
