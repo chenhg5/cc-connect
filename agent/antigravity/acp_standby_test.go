@@ -107,10 +107,13 @@ func TestAgyACPStandbyHelperProcess(t *testing.T) {
 			if supportsClose {
 				caps["sessionCapabilities"] = map[string]any{"close": map[string]any{}, "resume": map[string]any{}}
 			}
+			if os.Getenv("CC_AGY_ADVERTISE_TIER") == "1" {
+				caps["_meta"] = map[string]any{"antigravity": map[string]any{"tier": true}}
+			}
 			respond(req.ID, map[string]any{
 				"protocolVersion":   1,
 				"agentCapabilities": caps,
-				"agentInfo":         map[string]any{"name": "Antigravity ACP Fixture", "version": "1.5.30"},
+				"agentInfo":         map[string]any{"name": "Antigravity ACP Fixture", "version": "1.6.6"},
 			})
 		case "session/new":
 			nextSess++
@@ -121,7 +124,15 @@ func TestAgyACPStandbyHelperProcess(t *testing.T) {
 					_ = os.MkdirAll(filepath.Join(geminiDir, "antigravity-cli", "brain", activeSess, "scratch"), 0o755)
 				}
 			}
-			respond(req.ID, map[string]any{"sessionId": activeSess})
+			result := map[string]any{"sessionId": activeSess}
+			if os.Getenv("CC_AGY_WARM_POPULATED_MODELS") == "1" {
+				result["models"] = map[string]any{
+					"availableModels": []map[string]any{
+						{"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+					},
+				}
+			}
+			respond(req.ID, result)
 		case "session/resume":
 			sid, _ := req.Params["sessionId"].(string)
 			if sid == "" {
@@ -560,6 +571,78 @@ func TestAgyACPStandby_ConditionalClosePrewarmAndSafeBrainCleanup(t *testing.T) 
 	cleanupEmptyWarmupBrainDir(gemDir, "../escape")
 	if _, err := os.Stat(nonEmptyFile); err != nil {
 		t.Fatalf("non-empty brain file should never be deleted: %v", err)
+	}
+}
+
+func TestAgyACPStandbyWarmupRejectsEmptyModelCatalog(t *testing.T) {
+	workDir := t.TempDir()
+	logPath := filepath.Join(workDir, "acp.jsonl")
+	extraEnv := []string{
+		"CC_AGY_STANDBY_FIXTURE=1",
+		"CC_AGY_STANDBY_LOG=" + logPath,
+		"CC_AGY_SUPPORTS_CLOSE=1",
+		"CC_AGY_ADVERTISE_TIER=1",
+	}
+	spec := buildAgyACPStandbySpec(
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPStandbyHelperProcess$", "--"},
+		workDir,
+		extraEnv,
+	)
+	pool := newAgyACPStandbyPool(time.Minute)
+	t.Cleanup(pool.close)
+
+	pool.scheduleWarm(spec)
+	waitStandbyCond(t, "warmup completed", func() bool {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return len(pool.activeWarms) == 0 && pool.warmingCancel == nil
+	})
+	if slot := pool.claim(spec); slot != nil {
+		slot.stop()
+		t.Fatalf("poisoned standby with empty model catalog must not enter ready pool (pid=%d)", slot.pid())
+	}
+	var methods []string
+	for _, entry := range readStandbyLog(t, logPath) {
+		if m, _ := entry["method"].(string); m != "" {
+			methods = append(methods, m)
+		}
+	}
+	if got := strings.Join(methods, ","); got != "initialize,session/new,session/close" {
+		t.Fatalf("warmup methods = %q, want initialize,session/new,session/close", got)
+	}
+}
+
+func TestAgyACPStandbyWarmupAcceptsPopulatedModelCatalog(t *testing.T) {
+	workDir := t.TempDir()
+	logPath := filepath.Join(workDir, "acp.jsonl")
+	extraEnv := []string{
+		"CC_AGY_STANDBY_FIXTURE=1",
+		"CC_AGY_STANDBY_LOG=" + logPath,
+		"CC_AGY_SUPPORTS_CLOSE=1",
+		"CC_AGY_ADVERTISE_TIER=1",
+		"CC_AGY_WARM_POPULATED_MODELS=1",
+	}
+	spec := buildAgyACPStandbySpec(
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPStandbyHelperProcess$", "--"},
+		workDir,
+		extraEnv,
+	)
+	pool := newAgyACPStandbyPool(time.Minute)
+	t.Cleanup(pool.close)
+
+	pool.scheduleWarm(spec)
+	waitStandbyCond(t, "populated warmup ready", func() bool {
+		return pool.stats().StandbyProcesses == 1
+	})
+	slot := pool.claim(spec)
+	if slot == nil {
+		t.Fatal("expected populated warmup slot to be claimable")
+	}
+	defer slot.stop()
+	if !slot.supportsAntigravityTier {
+		t.Fatal("expected supportsAntigravityTier=true on warmed slot")
 	}
 }
 

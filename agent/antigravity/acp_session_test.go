@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -2201,4 +2203,473 @@ func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.
 			t.Fatalf("got errCount=%d resultCount=%d, want 1 and 1", errCount, resultCount)
 		}
 	})
+}
+
+func TestAgyACPModelCatalogHelperProcess(t *testing.T) {
+	mode := os.Getenv("CC_AGY_CATALOG_MODE")
+	if mode == "" {
+		return
+	}
+	for _, arg := range os.Args {
+		if arg == "--version" {
+			fmt.Println("1.6.6")
+			os.Exit(0)
+		}
+	}
+	countFile := os.Getenv("CC_AGY_CATALOG_COUNT_FILE")
+	bump := func() int {
+		if countFile == "" {
+			return 1
+		}
+		f, err := os.OpenFile(countFile, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+		if err != nil {
+			os.Exit(2)
+		}
+		_, _ = f.WriteString("x")
+		_ = f.Close()
+		b, _ := os.ReadFile(countFile)
+		return len(b)
+	}
+	pidFile := os.Getenv("CC_AGY_CATALOG_PID_FILE")
+	recordPID := func() {
+		if pidFile == "" {
+			return
+		}
+		f, err := os.OpenFile(pidFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+		}
+	}
+	geminiDir := strings.TrimSpace(os.Getenv("AGY_GEMINI_DIR"))
+	createEmptyBrain := func(sid string) {
+		if geminiDir == "" || sid == "" {
+			return
+		}
+		_ = os.MkdirAll(filepath.Join(geminiDir, "antigravity-cli", "brain", sid, "scratch"), 0o755)
+	}
+	populatedModelsResult := func(sid string) map[string]any {
+		return map[string]any{
+			"sessionId": sid,
+			"models": map[string]any{
+				"availableModels": []map[string]any{
+					{"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+					{"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+				},
+			},
+			"_meta": map[string]any{
+				"antigravity": map[string]any{
+					"tier": map[string]any{"id": "ultra-tier", "name": "Google AI Ultra"},
+				},
+			},
+		}
+	}
+
+	advertiseTier := mode != "legacy_empty_once_then_ok"
+	var attemptNum int
+	enc := json.NewEncoder(os.Stdout)
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+				ModelID   string `json:"modelId"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &req) != nil {
+			os.Exit(3)
+		}
+		switch req.Method {
+		case "initialize":
+			caps := map[string]any{
+				"sessionCapabilities": map[string]any{"close": map[string]any{}},
+			}
+			if advertiseTier {
+				caps["_meta"] = map[string]any{
+					"antigravity": map[string]any{"tier": true},
+				}
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"protocolVersion":   1,
+					"agentCapabilities": caps,
+					"agentInfo":         map[string]any{"name": "Catalog Fixture", "version": "1.6.6"},
+				},
+			})
+		case "session/new", "session/resume":
+			attemptNum = bump()
+			recordPID()
+			sid := req.Params.SessionID
+			if sid == "" {
+				sid = fmt.Sprintf("cat-%d-%d", os.Getpid(), attemptNum)
+			}
+			switch mode {
+			case "catalog_empty_once_then_ok", "legacy_empty_once_then_ok", "standby_empty_catalog_then_ok":
+				if attemptNum == 1 {
+					if req.Method == "session/new" {
+						createEmptyBrain(sid)
+					}
+					_ = enc.Encode(map[string]any{
+						"jsonrpc": "2.0", "id": req.ID,
+						"result": map[string]any{"sessionId": sid},
+					})
+					continue
+				}
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": populatedModelsResult(sid),
+				})
+			case "catalog_always_empty":
+				if req.Method == "session/new" {
+					createEmptyBrain(sid)
+				}
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{"sessionId": sid},
+				})
+			case "real_unknown_model":
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{
+						"sessionId": sid,
+						"models": map[string]any{
+							"availableModels": []map[string]any{
+								{"modelId": "gemini-4-hydrogen-high", "name": "Gemini Hydrogen (High)"},
+							},
+						},
+						"_meta": map[string]any{
+							"antigravity": map[string]any{
+								"tier": map[string]any{"id": "free-tier", "name": "Free"},
+							},
+						},
+					},
+				})
+			}
+		case "session/set_model":
+			if mode == "real_unknown_model" || (mode == "legacy_empty_once_then_ok" && attemptNum == 1) || (mode == "catalog_always_empty") {
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"error": map[string]any{
+						"code":    -32602,
+						"message": "Unknown model ID: " + req.Params.ModelID,
+					},
+				})
+				continue
+			}
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+		case "session/set_config_option", "session/set_mode", "session/close":
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+		}
+	}
+}
+
+func readDistinctPIDs(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pid file: %v", err)
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func TestAgyACPColdStartRetriesOnEmptyModelCatalog(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	gemDir := filepath.Join(dir, "gemini")
+	countFile := filepath.Join(dir, "count")
+	pidFile := filepath.Join(dir, "pids")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=catalog_empty_once_then_ok",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+		"CC_AGY_CATALOG_PID_FILE=" + pidFile,
+		"AGY_GEMINI_DIR=" + gemDir,
+	}
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "", extraEnv, 0, 0, nil,
+	)
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	pids := readDistinctPIDs(t, pidFile)
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected 2 distinct PIDs across retry, got %v", pids)
+	}
+	if entries, err := os.ReadDir(filepath.Join(gemDir, "antigravity-cli", "brain")); err == nil && len(entries) != 0 {
+		t.Fatalf("expected empty brain dir from failed attempt 1 to be cleaned up, got %v", entries)
+	}
+}
+
+func TestAgyACPResumeRetriesOnEmptyModelCatalog(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	gemDir := filepath.Join(dir, "gemini")
+	keepFile := filepath.Join(gemDir, "antigravity-cli", "brain", "existing-sid", "note.md")
+	if err := os.MkdirAll(filepath.Dir(keepFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	countFile := filepath.Join(dir, "count")
+	pidFile := filepath.Join(dir, "pids")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=catalog_empty_once_then_ok",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+		"CC_AGY_CATALOG_PID_FILE=" + pidFile,
+		"AGY_GEMINI_DIR=" + gemDir,
+	}
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "existing-sid", extraEnv, 0, 0, nil,
+	)
+	if err != nil {
+		t.Fatalf("expected resume retry to succeed, got %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	pids := readDistinctPIDs(t, pidFile)
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected 2 distinct PIDs across resume retry, got %v", pids)
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("resume must not delete existing brain dir: %v", err)
+	}
+}
+
+func TestAgyACPRetriesOnLegacyEmptyCatalogUnknownModelID(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	pidFile := filepath.Join(dir, "pids")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=legacy_empty_once_then_ok",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+		"CC_AGY_CATALOG_PID_FILE=" + pidFile,
+	}
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "", extraEnv, 0, 0, nil,
+	)
+	if err != nil {
+		t.Fatalf("expected legacy empty-catalog retry to succeed, got %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	pids := readDistinctPIDs(t, pidFile)
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected 2 distinct PIDs, got %v", pids)
+	}
+}
+
+func TestAgyACPModelCatalogUnavailableAfterExhaustedRetries(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=catalog_always_empty",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+	}
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "", extraEnv, 0, 0, nil,
+	)
+	if s != nil {
+		_ = s.Close()
+	}
+	if !errors.Is(err, errAgyACPModelCatalogUnavailable) {
+		t.Fatalf("expected errAgyACPModelCatalogUnavailable, got %v", err)
+	}
+	rawCount, readErr := os.ReadFile(countFile)
+	if readErr != nil {
+		t.Fatalf("read count file: %v", readErr)
+	}
+	if got := len(strings.TrimSpace(string(rawCount))); got != 1+agyACPModelCatalogRetries {
+		t.Fatalf("expected %d attempts, got %d", 1+agyACPModelCatalogRetries, got)
+	}
+}
+
+func TestAgyACPRealUnknownModelWithNonEmptyCatalogDoesNotRetry(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=real_unknown_model",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+	}
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "", extraEnv, 0, 0, nil,
+	)
+	if s != nil {
+		_ = s.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error for unknown model not in non-empty catalog")
+	}
+	if errors.Is(err, errAgyACPModelCatalogUnavailable) {
+		t.Fatalf("non-empty catalog unknown model must not be classified as catalog unavailable: %v", err)
+	}
+	for _, want := range []string{"available_models=1", "tier=Free"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error missing %q: %v", want, err)
+		}
+	}
+	rawCount, readErr := os.ReadFile(countFile)
+	if readErr != nil {
+		t.Fatalf("read count file: %v", readErr)
+	}
+	if got := len(strings.TrimSpace(string(rawCount))); got != 1 {
+		t.Fatalf("expected exactly 1 attempt (no retry), got %d", got)
+	}
+}
+
+func TestAgyACPModelCatalogRetryRespectsContextCancel(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 5 * time.Second
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=catalog_always_empty",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	s, err := newAgyACPSessionWithStandby(
+		ctx,
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "", extraEnv, 0, 0, nil,
+	)
+	if s != nil {
+		_ = s.Close()
+	}
+	if err == nil {
+		t.Fatal("expected context cancel error during retry backoff")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context error, got %v", err)
+	}
+	rawCount, readErr := os.ReadFile(countFile)
+	if readErr != nil {
+		t.Fatalf("read count file: %v", readErr)
+	}
+	if got := len(strings.TrimSpace(string(rawCount))); got != 1 {
+		t.Fatalf("canceled context must not start attempt 2, got %d", got)
+	}
+}
+
+func TestAgyACPStandbyClaimEmptyCatalogFallsBackToColdStart(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	pidFile := filepath.Join(dir, "pids")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=standby_empty_catalog_then_ok",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+		"CC_AGY_CATALOG_PID_FILE=" + pidFile,
+	}
+	args := buildAgyACPArgs([]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"}, "default")
+	spec := buildAgyACPStandbySpec(os.Args[0], args, dir, extraEnv)
+	pool := newAgyACPStandbyPool(time.Minute)
+	t.Cleanup(pool.close)
+
+	slot, err := newAgyACPStandbySlot(spec, nil)
+	if err != nil {
+		t.Fatalf("new standby slot: %v", err)
+	}
+	slot.mu.Lock()
+	slot.state = standbySlotReady
+	slot.warmLines = nil
+	slot.mu.Unlock()
+	slot.supportsAntigravityTier = true
+	pool.mu.Lock()
+	pool.slot = slot
+	pool.mu.Unlock()
+
+	standbyPID := slot.pid()
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "gemini-pro-orchestrator-neon", "", "default", "", extraEnv, 0, 0, pool,
+	)
+	if err != nil {
+		t.Fatalf("expected fallback to cold start after poisoned standby, got %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if s.cmd == nil || s.cmd.Process == nil || s.cmd.Process.Pid == standbyPID {
+		t.Fatalf("expected fresh fallback PID != poisoned standby PID %d", standbyPID)
+	}
+}
+
+func TestAgyACPSessionNewEmptyCatalogWithoutExplicitModelRetries(t *testing.T) {
+	origDelay := agyACPModelCatalogRetryDelay
+	agyACPModelCatalogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { agyACPModelCatalogRetryDelay = origDelay })
+
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	extraEnv := []string{
+		"CC_AGY_CATALOG_MODE=catalog_empty_once_then_ok",
+		"CC_AGY_CATALOG_COUNT_FILE=" + countFile,
+	}
+	s, err := newAgyACPSessionWithStandby(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPModelCatalogHelperProcess$", "--"},
+		dir, "", "", "default", "", extraEnv, 0, 0, nil,
+	)
+	if err != nil {
+		t.Fatalf("expected empty catalog retry with empty model to succeed, got %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	rawCount, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read count file: %v", err)
+	}
+	if got := len(strings.TrimSpace(string(rawCount))); got != 2 {
+		t.Fatalf("expected 2 attempts when model is empty and tier=true, got %d", got)
+	}
 }
