@@ -47,9 +47,14 @@
 <details open>
 <summary>Спонсоры</summary>
 
-[![myco](assets/sponsors/myco-banner-en.png)](https://github.com/myco-ai/myco)
+<a href="https://xiu.ai/ru?utm_source=cc_connect&amp;utm_medium=paid_collab&amp;utm_campaign=oss_cc_connect_202612&amp;utm_content=readme_ru">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/xiuai-dark.png">
+    <img src="assets/sponsors/xiuai-light.png" alt="XiuAI" width="640">
+  </picture>
+</a>
 
-**[myco](https://github.com/myco-ai/myco)** — новый проект автора cc-connect: одно приложение с открытым исходным кодом для Claude Code, Codex и других ваших агентов, на компьютере и на телефоне. cc-connect приводит агента в ваш мессенджер; myco объединяет всех ваших агентов и компьютеры в один проект с общей памятью. MIT, собственный хаб, без телеметрии.
+**[XiuAI](https://xiu.ai/ru?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_ru)** — XiuAI — мультимодельная API-платформа для разработчиков и команд. Один ключ открывает доступ по нативным интерфейсам к Claude, GPT, Gemini, DeepSeek и другим ведущим моделям, а также к открытым моделям без цензуры на серверах XiuAI. Тарифы на многие флагманские модели ниже опубликованных справочных цен поставщиков, с оплатой по фактическому расходу и без комиссии платформы. Бесплатное настольное приложение XIU настраивает Claude Code и Codex в один клик. Команды могут задавать бюджеты и отслеживать расход по проектам, а корпоративные клиенты — развернуть шлюз в собственной сети. Пользователи CC-Connect могут получить эксклюзивный бонус в размере 1 доллара США через службу поддержки на официальном сайте.
 
 ---
 

@@ -1269,6 +1269,7 @@ func main() {
 		mgmtSrv.SetGetProjectConfig(config.GetProjectConfigDetails)
 		mgmtSrv.SetSaveProviderRefs(config.SaveProviderRefs)
 		mgmtSrv.SetConfigFilePath(configPath)
+		mgmtSrv.SetRedactedConfigView(config.RedactedConfigView)
 		mgmtSrv.SetGetGlobalSettings(config.GetGlobalSettings)
 		mgmtSrv.SetSaveGlobalSettings(func(updates map[string]any) error {
 			u := config.GlobalSettingsUpdate{}
@@ -1337,8 +1338,11 @@ func main() {
 		mgmtSrv.SetAddGlobalProvider(func(info core.GlobalProviderInfo) error {
 			return config.AddGlobalProvider(globalProviderToConfig(info))
 		})
-		mgmtSrv.SetUpdateGlobalProvider(func(name string, info core.GlobalProviderInfo) error {
-			return config.UpdateGlobalProvider(name, globalProviderToConfig(info))
+		mgmtSrv.SetUpdateGlobalProvider(func(name string, info core.GlobalProviderInfo, p core.ProviderUpdatePresence) error {
+			return config.UpdateGlobalProviderWithPresence(name, globalProviderToConfig(info), config.ProviderUpdatePresence{
+				APIKey: p.APIKey, Env: p.Env, BaseURL: p.BaseURL, Endpoints: p.Endpoints,
+				Codex: p.Codex, CodexHTTPHeaders: p.CodexHTTPHeaders, CodexEnvKey: p.CodexEnvKey,
+			})
 		})
 		mgmtSrv.SetRemoveGlobalProvider(func(name string) error {
 			return config.RemoveGlobalProvider(name)
@@ -2264,6 +2268,7 @@ func configProviderToGlobal(p config.ProviderConfig) core.GlobalProviderInfo {
 	}
 	if p.Codex != nil {
 		info.Codex = &core.GlobalCodexConfig{
+			EnvKey:      p.Codex.EnvKey,
 			WireAPI:     p.Codex.WireAPI,
 			HTTPHeaders: p.Codex.HTTPHeaders,
 		}
@@ -2298,6 +2303,7 @@ func globalProviderToConfig(info core.GlobalProviderInfo) config.ProviderConfig 
 	}
 	if info.Codex != nil {
 		p.Codex = &config.CodexProviderConfig{
+			EnvKey:      info.Codex.EnvKey,
 			WireAPI:     info.Codex.WireAPI,
 			HTTPHeaders: info.Codex.HTTPHeaders,
 		}

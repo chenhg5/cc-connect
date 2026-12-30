@@ -1,54 +1,81 @@
+import { useId, useState } from 'react';
+import type { InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from 'react';
+import { EyeIcon, EyeSlashIcon } from '@phosphor-icons/react';
+import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
-import type { InputHTMLAttributes, TextareaHTMLAttributes } from 'react';
+import { IconButton } from './Button';
+import { Field } from './Fields';
+
+/** Shared look of every field. Phones get 16px text, which also stops iOS from zooming in on focus. */
+export const fieldClass = cn(
+  'w-full rounded-md border border-control-line bg-control text-base text-ink md:text-ui',
+  'placeholder:text-ink-3 hover:border-ink-3 disabled:pointer-events-none disabled:opacity-45',
+  'focus:border-tint focus:outline focus:outline-2 focus:outline-offset-0 focus:outline-tint/35',
+  'aria-[invalid=true]:border-bad',
+);
+export const fieldHeight = 'h-11 px-2.5 md:h-8';
 
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
-  label?: string;
+  label?: ReactNode;
+  hint?: ReactNode;
+  /** What is wrong with the value. Takes the place of the hint. */
+  error?: ReactNode;
+  /** A small button inside the field, at its right end. */
+  end?: ReactNode;
 }
 
-export function Input({ label, className, ...props }: InputProps) {
+export function Input({ label, hint, error, end, className, id, ...props }: InputProps) {
+  const autoId = useId();
   return (
-    <div className="space-y-1.5">
-      {label && (
-        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>
+    <Field label={label} htmlFor={id ?? autoId} noteId={`${autoId}-hint`} hint={hint} error={error}>
+      <div className="relative">
+        <input
+          id={id ?? autoId}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={hint || error ? `${autoId}-hint` : undefined}
+          className={cn(fieldClass, fieldHeight, end && 'pr-11 md:pr-9', className)}
+          {...props}
+        />
+        {end && <div className="absolute inset-y-0 right-0 flex items-center md:right-0.5">{end}</div>}
+      </div>
+    </Field>
+  );
+}
+
+/** For a password or key, with a button that shows it. */
+export function SecretInput(props: Omit<InputProps, 'type' | 'end'>) {
+  const { t } = useTranslation();
+  const [shown, setShown] = useState(false);
+  return (
+    <Input
+      autoComplete="off"
+      {...props}
+      type={shown ? 'text' : 'password'}
+      end={(
+        <IconButton size="sm" label={t('common.showPassword')} aria-pressed={shown} onClick={() => setShown(!shown)}>
+          {shown ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}
+        </IconButton>
       )}
-      <input
-        className={cn(
-          'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200',
-          'border border-gray-300/90 dark:border-white/[0.1]',
-          'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)] dark:backdrop-blur-md',
-          'text-gray-900 dark:text-white',
-          'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          'placeholder:text-gray-400 dark:placeholder:text-gray-500',
-          className
-        )}
-        {...props}
-      />
-    </div>
+    />
   );
 }
 
 interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label?: string;
+  error?: ReactNode;
 }
 
-export function Textarea({ label, className, ...props }: TextareaProps) {
+export function Textarea({ label, error, className, id, ...props }: TextareaProps) {
+  const autoId = useId();
   return (
-    <div className="space-y-1.5">
-      {label && (
-        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>
-      )}
+    <Field label={label} htmlFor={id ?? autoId} noteId={`${autoId}-hint`} error={error}>
       <textarea
-        className={cn(
-          'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 resize-none',
-          'border border-gray-300/90 dark:border-white/[0.1]',
-          'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)] dark:backdrop-blur-md',
-          'text-gray-900 dark:text-white',
-          'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          'placeholder:text-gray-400 dark:placeholder:text-gray-500',
-          className
-        )}
+        id={id ?? autoId}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? `${autoId}-hint` : undefined}
+        className={cn(fieldClass, 'block resize-none px-2.5 py-2.5 md:py-1.5', className)}
         {...props}
       />
-    </div>
+    </Field>
   );
 }
