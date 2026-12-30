@@ -1101,7 +1101,7 @@ Send voice messages — cc-connect transcribes them automatically.
 
 **Supported:** Feishu, WeChat Work, Telegram, LINE, Discord, Slack
 
-**Requirements:** OpenAI/Groq API key, `ffmpeg`
+Install `ffmpeg` for audio conversion. Cloud providers require their own API keys.
 
 ### Configure
 
@@ -1120,6 +1120,26 @@ api_key = "sk-xxx"
 # api_key = "gsk_xxx"
 # model = "whisper-large-v3-turbo"
 ```
+
+### Transcribe locally with FunASR
+
+Start the [FunASR](https://github.com/modelscope/FunASR) server on the same machine as cc-connect. The first run downloads the SenseVoice model.
+
+```bash
+python -m pip install torch torchaudio
+python -m pip install funasr fastapi uvicorn python-multipart
+funasr-server --host 127.0.0.1 --model sensevoice --device cpu
+```
+
+Use this configuration in place of the cloud example above, then restart cc-connect.
+
+```toml
+[speech]
+enabled = true
+provider = "funasr"
+```
+
+The default local server needs no API key. If you use a different server, set `[speech.funasr]` with its `base_url` ending in `/v1` and its `model`. In Docker, use an address reachable from the cc-connect container. Keep the local service private. Only transcription runs locally. The resulting text still goes to your configured agent.
 
 ### Install ffmpeg
 

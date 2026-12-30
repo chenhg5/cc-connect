@@ -706,7 +706,7 @@ cc-connect задаёт `CC_CONNECT_PERMISSION_HOOK_SKIP=1` в окружени�
 
 **Поддерживаются:** Feishu, WeChat Work, Telegram, LINE, Discord, Slack
 
-**Требования:** API-ключ OpenAI/Groq, `ffmpeg`
+Для преобразования звука установите `ffmpeg`. Для облачных сервисов нужны соответствующие ключи API.
 
 ### Настройка
 
@@ -725,6 +725,26 @@ api_key = "sk-xxx"
 # api_key = "gsk_xxx"
 # model = "whisper-large-v3-turbo"
 ```
+
+### Локальное распознавание с FunASR
+
+Запустите сервер [FunASR](https://github.com/modelscope/FunASR) на том же компьютере, что и cc-connect. При первом запуске загрузится модель SenseVoice.
+
+```bash
+python -m pip install torch torchaudio
+python -m pip install funasr fastapi uvicorn python-multipart
+funasr-server --host 127.0.0.1 --model sensevoice --device cpu
+```
+
+Замените пример облачной конфигурации выше следующими настройками и перезапустите cc-connect.
+
+```toml
+[speech]
+enabled = true
+provider = "funasr"
+```
+
+Локальному серверу по умолчанию не нужен ключ API. Для другого сервера укажите в `[speech.funasr]` адрес `base_url` с окончанием `/v1` и имя модели `model`. В Docker используйте адрес, доступный из контейнера cc-connect. Не открывайте доступ к локальному серверу из интернета. Распознавание выполняется локально, а полученный текст отправляется настроенному агенту.
 
 ### Установка ffmpeg
 

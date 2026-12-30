@@ -822,6 +822,9 @@ func main() {
 				Language: cfg.Speech.Language,
 			}
 			switch cfg.Speech.Provider {
+			case "funasr":
+				s := cfg.Speech.FunASR
+				speechCfg.STT = core.NewFunASR(s.APIKey, s.BaseURL, s.Model)
 			case "groq":
 				apiKey := cfg.Speech.Groq.APIKey
 				model := cfg.Speech.Groq.Model

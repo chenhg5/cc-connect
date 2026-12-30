@@ -949,7 +949,7 @@ cc-connect 启动 Claude Code 子进程时会在环境中设置 `CC_CONNECT_PERM
 
 **支持平台：** 飞书、企业微信、Telegram、LINE、Discord、Slack
 
-**前置条件：** OpenAI/Groq API Key，`ffmpeg`
+请安装 `ffmpeg` 用于音频格式转换。使用云服务时需提供相应的 API 密钥。
 
 ### 配置
 
@@ -966,6 +966,26 @@ api_key = "sk-xxx"
 # api_key = "gsk_xxx"
 # model = "whisper-large-v3-turbo"
 ```
+
+### 使用 FunASR 本地转写
+
+在运行 cc-connect 的机器上启动 [FunASR](https://github.com/modelscope/FunASR) 服务。首次启动会下载 SenseVoice 模型。
+
+```bash
+python -m pip install torch torchaudio
+python -m pip install funasr fastapi uvicorn python-multipart
+funasr-server --host 127.0.0.1 --model sensevoice --device cpu
+```
+
+将上面的云服务示例替换为以下配置，然后重启 cc-connect。
+
+```toml
+[speech]
+enabled = true
+provider = "funasr"
+```
+
+默认本地服务无需密钥。若使用其他服务地址，在 `[speech.funasr]` 下填写以 `/v1` 结尾的 `base_url` 和服务使用的 `model`。容器部署时请使用 cc-connect 容器可访问的地址。请勿将本地服务公开到互联网。语音在本地转写，转写文本仍会发送给配置的智能体。
 
 ### 安装 ffmpeg
 
