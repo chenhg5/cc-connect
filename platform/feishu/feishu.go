@@ -8625,7 +8625,7 @@ func buildCardJSONWithStatus(content string, status core.CardStatus) string {
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{
-			"width_mode": "default", // schema 2.0 field; was wide_screen_mode (schema 1.0)
+			"width_mode": "fill",
 		},
 		"header": map[string]any{
 			"template": template,
@@ -8875,6 +8875,7 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{
+			"width_mode":                 "fill",
 			"streaming_mode":             streaming,
 			"update_multi":               true,
 			"enable_forward_interaction": true,

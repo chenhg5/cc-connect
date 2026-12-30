@@ -206,9 +206,9 @@ func newProgressCard(payload *core.ProgressCardPayload) (*progressCardModel, str
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{
-			"wide_screen_mode": true,
-			"update_multi":     true,
-			"summary":          map[string]any{"content": view.summary},
+			"width_mode":   "fill",
+			"update_multi": true,
+			"summary":      map[string]any{"content": view.summary},
 		},
 		"body": map[string]any{"elements": elements},
 	}

@@ -50,6 +50,7 @@ func (p *Platform) SendImageBatch(ctx context.Context, rctx any, images []core.I
 	}
 	content, err := json.Marshal(map[string]any{
 		"schema": "2.0",
+		"config": map[string]any{"width_mode": "fill"},
 		"body": map[string]any{
 			"elements": []galleryElement{{Tag: "img_combination", Mode: "bisect", Images: keys}},
 		},
