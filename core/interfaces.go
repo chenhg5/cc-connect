@@ -754,6 +754,7 @@ type UsageWindow struct {
 	WindowSeconds     int
 	ResetAfterSeconds int
 	ResetAtUnix       int64
+	Warning           bool // the provider flags this window as nearly or fully used
 }
 
 // UsageCredits contains optional credit/balance metadata.
