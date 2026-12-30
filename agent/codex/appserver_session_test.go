@@ -1749,3 +1749,19 @@ func TestAppServerSession_CloseReturnsErrorOnTimeout(t *testing.T) {
 	close(released)
 	s.wg.Done()
 }
+
+func TestAppServerSessionRejectsWrongResumeID(t *testing.T) {
+	s := newTransportTestSession(t)
+	s.pending = make(map[int64]chan rpcResponseEnvelope)
+	s.stdin = transportTestWriter(func(p []byte) (int, error) {
+		var req struct{ ID int64 }
+		if err := json.Unmarshal(p, &req); err != nil {
+			return 0, err
+		}
+		s.handleResponse(rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"thread":{"id":"unexpected"}}`)})
+		return len(p), nil
+	})
+	if err := s.ensureThread("selected"); err == nil || s.CurrentSessionID() == "unexpected" {
+		t.Fatal("accepted a different thread")
+	}
+}

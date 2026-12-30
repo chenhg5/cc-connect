@@ -205,7 +205,7 @@ func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string
 	}
 
 	var targetPlatform Platform
-	for _, p := range engine.platforms {
+	for _, p := range engine.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -286,7 +286,7 @@ func (ws *WebhookServer) executeShell(engine *Engine, req WebhookRequest, event 
 	}
 
 	var targetPlatform Platform
-	for _, p := range engine.platforms {
+	for _, p := range engine.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break

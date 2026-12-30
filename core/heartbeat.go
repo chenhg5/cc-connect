@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"time"
 )
+
+var errHeartbeatBusy = errors.New("heartbeat session is busy")
 
 // HeartbeatConfig holds runtime heartbeat settings for a single project.
 type HeartbeatConfig struct {
@@ -337,27 +340,6 @@ func (hs *HeartbeatScheduler) run(entry *heartbeatEntry) {
 func (hs *HeartbeatScheduler) execute(entry *heartbeatEntry) {
 	cfg := entry.config
 
-	if cfg.OnlyWhenIdle {
-		// /bg: "idle" means the foreground conversation is idle; a background
-		// lane being busy must not suppress the heartbeat. The lane lives in
-		// the workspace-aware SessionManager, not always the global one.
-		_, sessions := entry.engine.sessionContextForKey(cfg.SessionKey)
-		if sessions == nil {
-			sessions = entry.engine.sessions
-		}
-		lane := sessions.ForegroundLane(cfg.SessionKey)
-		session := sessions.GetOrCreateActive(lane.Key)
-		if gen, ok := session.TryLock(); !ok {
-			slog.Debug("heartbeat: session busy, skipping", "project", entry.project, "session_key", cfg.SessionKey)
-			hs.mu.Lock()
-			entry.skippedBusy++
-			hs.mu.Unlock()
-			return
-		} else {
-			session.Unlock(gen)
-		}
-	}
-
 	prompt := cfg.Prompt
 	if prompt == "" {
 		prompt = readHeartbeatMD(entry.workDir)
@@ -369,16 +351,30 @@ func (hs *HeartbeatScheduler) execute(entry *heartbeatEntry) {
 	slog.Info("heartbeat: executing", "project", entry.project, "session_key", cfg.SessionKey, "prompt_len", len(prompt))
 
 	timeout := time.Duration(cfg.TimeoutMins) * time.Minute
+	admissionCtx, cancelAdmission := entry.engine.scheduledAdmissionContext()
+	defer cancelAdmission()
 	done := make(chan error, 1)
 	go func() {
-		done <- entry.engine.ExecuteHeartbeat(cfg.SessionKey, prompt, cfg.Silent)
+		done <- entry.engine.executeHeartbeat(admissionCtx, cfg.SessionKey, prompt, cfg.Silent, cfg.OnlyWhenIdle)
 	}()
 
 	var err error
 	select {
 	case err = <-done:
 	case <-time.After(timeout):
+		cancelAdmission()
 		err = fmt.Errorf("heartbeat timed out after %v", timeout)
+	case <-hs.stopCh:
+		cancelAdmission()
+		err = fmt.Errorf("heartbeat interrupted by shutdown")
+	}
+
+	if errors.Is(err, errHeartbeatBusy) {
+		slog.Debug("heartbeat: session busy, skipping", "project", entry.project, "session_key", cfg.SessionKey)
+		hs.mu.Lock()
+		entry.skippedBusy++
+		hs.mu.Unlock()
+		return
 	}
 
 	hs.mu.Lock()

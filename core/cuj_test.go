@@ -3659,7 +3659,10 @@ func (a *cujBoundPermissionAgent) StartSession(context.Context, string) (AgentSe
 	return a.session, nil
 }
 
-type cujBoundPermissionSession struct{ *cujAgentSession }
+type cujBoundPermissionSession struct {
+	*cujAgentSession
+	forceSecondReview bool
+}
 
 func (s *cujBoundPermissionSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
 	s.events <- Event{Type: EventPermissionRequest, RequestID: "first", ToolName: "Bash", ToolInput: "first command"}
@@ -3668,7 +3671,7 @@ func (s *cujBoundPermissionSession) Send(string, string, []ImageAttachment, []Fi
 
 func (s *cujBoundPermissionSession) RespondPermission(id string, result PermissionResult) error {
 	if id == "first" {
-		s.events <- Event{Type: EventPermissionRequest, RequestID: "second", ToolName: "Patch", ToolInput: "second change"}
+		s.events <- Event{Type: EventPermissionRequest, RequestID: "second", ToolName: "Patch", ToolInput: "second change", PermissionRequiresReview: s.forceSecondReview}
 	} else {
 		s.events <- Event{Type: EventResult, Content: "second decision: " + result.Behavior, Done: true}
 	}
@@ -3679,8 +3682,14 @@ func (s *cujBoundPermissionSession) RespondPermission(id string, result Permissi
 // the second tool. Old cards must neither approve a new request nor enable
 // session-wide approval, even while another prompt is waiting.
 func TestCUJ_C8_RequestBoundPermissionCards(t *testing.T) {
+	t.Run("stale card", func(t *testing.T) { checkCUJPermissionCards(t, false) })
+	t.Run("explicit review after allow all", func(t *testing.T) { checkCUJPermissionCards(t, true) })
+}
+
+func checkCUJPermissionCards(t *testing.T, forceSecondReview bool) {
+	t.Helper()
 	p := &cujPermissionCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}, cards: make(chan *Card, 8)}
-	s := &cujBoundPermissionSession{newCUJAgentSession()}
+	s := &cujBoundPermissionSession{cujAgentSession: newCUJAgentSession(), forceSecondReview: forceSecondReview}
 	e := NewEngine("bound-permissions", &cujBoundPermissionAgent{session: s}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
 	key := "card:user"
@@ -3716,7 +3725,11 @@ func TestCUJ_C8_RequestBoundPermissionCards(t *testing.T) {
 	}
 	message("run two tools", false)
 	first := awaitCard()
-	message("perm:"+first+":allow", true)
+	firstAction := "allow"
+	if forceSecondReview {
+		firstAction = "allow_all"
+	}
+	message("perm:"+first+":"+firstAction, true)
 	second := awaitCard()
 	if first == second {
 		t.Fatal("successive prompts reused the same binding")
@@ -4004,4 +4017,102 @@ func TestCUJ_BG2_ShowAndReturnToIdleConversation(t *testing.T) {
 	send("/fg 2")
 	send("/history")
 	waitForSentContaining(t, p, "release notes", time.Second)
+}
+
+type cujReviewCardPlatform struct {
+	*cujPermissionCardPlatform
+	failDelivery bool
+}
+
+func (*cujReviewCardPlatform) SupportsManagedPermissionCards() bool { return true }
+
+func (p *cujReviewCardPlatform) SendCard(ctx context.Context, replyCtx any, card *Card) error {
+	if p.failDelivery {
+		return errors.New("card delivery failed")
+	}
+	return p.cujPermissionCardPlatform.SendCard(ctx, replyCtx, card)
+}
+
+func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
+	newJourney := func(t *testing.T, timeout time.Duration, failDelivery bool) (*cujReviewCardPlatform, func(string, string, bool)) {
+		t.Helper()
+		p := &cujReviewCardPlatform{
+			cujPermissionCardPlatform: &cujPermissionCardPlatform{
+				stubPlatformEngine: stubPlatformEngine{n: "card"}, cards: make(chan *Card, 8),
+			},
+			failDelivery: failDelivery,
+		}
+		s := &cujBoundPermissionSession{cujAgentSession: newCUJAgentSession()}
+		e := NewEngine("project-review", &cujBoundPermissionAgent{session: s}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+		t.Cleanup(func() { _ = e.Stop() })
+		e.SetPermissionReview([]string{"card:reviewer"}, timeout)
+		return p, func(actor, content string, callback bool) {
+			e.ReceiveMessage(p, &Message{SessionKey: "card:group", Platform: "card", UserID: actor, Content: content, IsPermissionResponse: callback})
+		}
+	}
+	awaitCard := func(t *testing.T, p *cujReviewCardPlatform) string {
+		t.Helper()
+		select {
+		case card := <-p.cards:
+			var id string
+			var decisions []string
+			for _, element := range card.Elements {
+				if actions, ok := element.(CardActions); ok {
+					for _, button := range actions.Buttons {
+						binding := button.Extra["perm_request_id"]
+						if binding == "" || (id != "" && binding != id) {
+							t.Fatal("approval buttons must be bound to one request")
+						}
+						id = binding
+						decisions = append(decisions, button.Value)
+					}
+				}
+			}
+			if strings.Join(decisions, ",") != "perm:allow,perm:deny" {
+				t.Fatalf("approval actions = %v, want only Allow and Deny", decisions)
+			}
+			return id
+		case <-time.After(3 * time.Second):
+			t.Fatal("approval card not delivered")
+			return ""
+		}
+	}
+	waitForReply := func(t *testing.T, p *cujReviewCardPlatform, want string) {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+			if strings.Contains(strings.Join(p.getSent(), "\n"), want) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("messages = %v, want %q", p.getSent(), want)
+	}
+
+	t.Run("authorized and request scoped", func(t *testing.T) {
+		p, send := newJourney(t, time.Minute, false)
+		send("requester", "run two example tools", false)
+		first := awaitCard(t, p)
+		send("requester", "perm:"+first+":deny", true)
+		send("reviewer", "perm:"+first+":allow_all", true)
+		send("reviewer", "perm:"+first+":allow", true)
+		second := awaitCard(t, p)
+		send("reviewer", "perm:"+first+":deny", true)
+		send("requester", "perm:"+second+":deny", true)
+		send("reviewer", "perm:"+second+":allow", true)
+		waitForReply(t, p, "second decision: allow")
+	})
+	t.Run("expired cards cannot grant", func(t *testing.T) {
+		p, send := newJourney(t, 200*time.Millisecond, false)
+		send("requester", "run two example tools", false)
+		first := awaitCard(t, p)
+		second := awaitCard(t, p)
+		send("reviewer", "perm:"+first+":allow", true)
+		waitForReply(t, p, "second decision: deny")
+		send("reviewer", "perm:"+second+":allow", true)
+	})
+	t.Run("delivery failure denies both requests", func(t *testing.T) {
+		p, send := newJourney(t, time.Minute, true)
+		send("requester", "run two example tools", false)
+		waitForReply(t, p, "second decision: deny")
+	})
 }

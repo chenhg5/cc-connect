@@ -30,42 +30,33 @@ func occupiedPort(t *testing.T) int {
 // depending on scheduler timing or exhausting the machine's ephemeral range.
 func TestBinaryStartupPortCollisionRecovery(t *testing.T) {
 	requireAgentBinary(t, "codex")
-	for _, target := range []string{"bridge", "gateway"} {
-		t.Run(target, func(t *testing.T) {
-			busy := occupiedPort(t)
-			allocations := 0
-			ports := func(t *testing.T) (int, int) {
-				bridge, gateway := freePortPair(t)
-				allocations++
-				if allocations == 1 {
-					if target == "bridge" {
-						bridge = busy
-					} else {
-						gateway = busy
-					}
-				}
-				return bridge, gateway
-			}
-			env := newBinaryEnvWithPorts(t, "codex", map[string]any{"work_dir": t.TempDir()}, bbplatform.ProfileText, nil, ports)
-			if env.run.attempts != 2 || allocations != 2 {
-				t.Fatalf("attempts=%d allocations=%d want exactly two", env.run.attempts, allocations)
-			}
-			env.SendNoWait("/help")
-			reply := env.Platform.WaitForReply(0, 5*time.Second)
-			if reply == nil || !strings.Contains(reply.Content, "/new") {
-				t.Fatalf("fresh authenticated bridge did not deliver /help: %s", env.Platform.AllText())
-			}
-			env.Restart()
-			if env.run.attempts != 3 {
-				t.Fatalf("normal restart attempts=%d want three total", env.run.attempts)
-			}
-			before := env.Platform.MessageCount()
-			env.SendNoWait("/version")
-			reply = env.Platform.WaitForReply(before, 5*time.Second)
-			if reply == nil || !strings.Contains(reply.Content, "cc-connect") {
-				t.Fatalf("restart lost command routing: %s", env.Platform.AllText())
-			}
-		})
+	busy := occupiedPort(t)
+	allocations := 0
+	port := func(t *testing.T) int {
+		allocations++
+		if allocations == 1 {
+			return busy
+		}
+		return freeBridgePort(t)
+	}
+	env := newBinaryEnvWithPorts(t, "codex", map[string]any{"work_dir": t.TempDir()}, bbplatform.ProfileText, nil, port)
+	if env.run.attempts != 2 || allocations != 2 {
+		t.Fatalf("attempts=%d allocations=%d want exactly two", env.run.attempts, allocations)
+	}
+	env.SendNoWait("/help")
+	reply := env.Platform.WaitForReply(0, 5*time.Second)
+	if reply == nil || !strings.Contains(reply.Content, "/new") {
+		t.Fatalf("fresh authenticated bridge did not deliver /help: %s", env.Platform.AllText())
+	}
+	env.Restart()
+	if env.run.attempts != 3 {
+		t.Fatalf("normal restart attempts=%d want three total", env.run.attempts)
+	}
+	before := env.Platform.MessageCount()
+	env.SendNoWait("/version")
+	reply = env.Platform.WaitForReply(before, 5*time.Second)
+	if reply == nil || !strings.Contains(reply.Content, "cc-connect") {
+		t.Fatalf("restart lost command routing: %s", env.Platform.AllText())
 	}
 }
 
@@ -77,19 +68,18 @@ func TestBinaryStartupFailureIsBounded(t *testing.T) {
 		busy := occupiedPort(t)
 		allocations := 0
 		t.Cleanup(func() { fmt.Printf("I109_ALLOCATIONS=%d\n", allocations) })
-		ports := func(t *testing.T) (int, int) {
-			bridge, gateway := freePortPair(t)
+		port := func(t *testing.T) int {
 			allocations++
 			if scenario == "collision" {
-				bridge = busy
+				return busy
 			}
-			return bridge, gateway
+			return freeBridgePort(t)
 		}
 		agent := "codex"
 		if scenario == "config" {
 			agent = "i109-unknown-agent"
 		}
-		newBinaryEnvWithPorts(t, agent, map[string]any{"work_dir": t.TempDir()}, bbplatform.ProfileText, nil, ports)
+		newBinaryEnvWithPorts(t, agent, map[string]any{"work_dir": t.TempDir()}, bbplatform.ProfileText, nil, port)
 		t.Fatal("expected startup to fail")
 	}
 	requireAgentBinary(t, "codex")

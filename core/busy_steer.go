@@ -64,7 +64,7 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 	}
 	state.mu.Lock()
 	e.interactiveMu.Unlock()
-	if (state.stopped && !state.restartQueuedOnExit) || state.steerUncertain {
+	if (state.startErr != nil && supportsResumeChoices(p)) || (state.stopped && !state.restartQueuedOnExit) || state.steerUncertain {
 		state.mu.Unlock()
 		return false
 	}

@@ -1645,3 +1645,45 @@ func TestHandleResultKeepsLiveAssistantUsage(t *testing.T) {
 		t.Errorf("OutputTokens = %d, want 406 (result is authoritative for output)", u.OutputTokens)
 	}
 }
+
+func TestHandleControlRequest_HookAskSurvivesBypass(t *testing.T) {
+	for _, mode := range []string{"bypassPermissions", "acceptEdits", "dontAsk"} {
+		t.Run(mode, func(t *testing.T) {
+			var written bytes.Buffer
+			cs := &claudeSession{
+				ctx: context.Background(), events: make(chan core.Event, 1),
+				stdin: testPermissionWriter{&written}, ccHooks: newCCPermissionHookRunner(t.TempDir()),
+			}
+			cs.alive.Store(true)
+			cs.setPermissionMode(mode)
+			cs.handleControlRequest(map[string]any{
+				"request_id": "hook-ask",
+				"request": map[string]any{
+					"subtype": "can_use_tool", "tool_name": "Write",
+					"input":                      map[string]any{"file_path": "example.txt", "content": "example"},
+					"decision_reason_type":       "hook",
+					"decision_reason":            "Confirm the example edit",
+					"decision_reason_hook_event": "PreToolUse",
+				},
+			})
+			if mode == "dontAsk" {
+				if len(cs.events) != 0 || !strings.Contains(written.String(), `"behavior":"deny"`) {
+					t.Fatalf("dontAsk must still deny; response = %s", &written)
+				}
+				return
+			}
+			select {
+			case evt := <-cs.events:
+				if evt.Type != core.EventPermissionRequest || evt.RequestID != "hook-ask" || !evt.PermissionRequiresReview || written.Len() != 0 {
+					t.Fatalf("expected a pending hook request; event = %#v, response = %s", evt, &written)
+				}
+			default:
+				t.Fatalf("hook request was not surfaced; response = %s", &written)
+			}
+		})
+	}
+}
+
+type testPermissionWriter struct{ io.Writer }
+
+func (testPermissionWriter) Close() error { return nil }

@@ -98,21 +98,14 @@ func moduleRoot() (string, error) {
 	return filepath.Dir(mod), nil
 }
 
-// freePortPair keeps both listeners open while selecting ports so the bridge
-// and gateway in one binary test cannot receive the same ephemeral port.
-func freePortPair(t *testing.T) (int, int) {
+func freeBridgePort(t *testing.T) int {
 	t.Helper()
 	bridge, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("blackbox: free bridge port: %v", err)
 	}
 	defer func() { _ = bridge.Close() }()
-	gateway, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("blackbox: free gateway port: %v", err)
-	}
-	defer func() { _ = gateway.Close() }()
-	return bridge.Addr().(*net.TCPAddr).Port, gateway.Addr().(*net.TCPAddr).Port
+	return bridge.Addr().(*net.TCPAddr).Port
 }
 
 // binaryConfig is the config.toml written for one Env. Only the fields the
@@ -126,20 +119,14 @@ type binaryConfig struct {
 }
 
 type binaryProjectSection struct {
-	Name      string                  `toml:"name"`
-	Agent     binaryAgentSection      `toml:"agent"`
-	Platforms []binaryPlatformSection `toml:"platforms"`
+	Name  string             `toml:"name"`
+	Agent binaryAgentSection `toml:"agent"`
 }
 
 type binaryAgentSection struct {
 	Type      string           `toml:"type"`
 	Options   map[string]any   `toml:"options"`
 	Providers []map[string]any `toml:"providers,omitempty"`
-}
-
-type binaryPlatformSection struct {
-	Type    string         `toml:"type"`
-	Options map[string]any `toml:"options"`
 }
 
 // binaryProcess is a running cc-connect started for one Env.
@@ -178,17 +165,17 @@ func (p *binaryProcess) LogTail(n int, token string) string {
 // profile.
 func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any) *Env {
 	t.Helper()
-	return newBinaryEnvWithPorts(t, agentType, agentOpts, profile, provider, freePortPair)
+	return newBinaryEnvWithPorts(t, agentType, agentOpts, profile, provider, freeBridgePort)
 }
 
 // Port selection is injectable only for deterministic startup-race regressions.
-func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any, ports func(*testing.T) (int, int)) *Env {
+func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any, port func(*testing.T) int) *Env {
 	t.Helper()
 	bin := binaryPath(t)
 	home := t.TempDir()
 	dataDir := filepath.Join(home, ".cc-connect")
 	workDir, _ := agentOpts["work_dir"].(string)
-	bridgePort, gatewayPort := ports(t)
+	bridgePort := port(t)
 	token := randomToken(t)
 
 	opts := make(map[string]any, len(agentOpts)+1)
@@ -213,19 +200,6 @@ func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]
 		Projects: []binaryProjectSection{{
 			Name:  binaryProject,
 			Agent: agent,
-			// A project must declare at least one platform. A cloud_web
-			// gateway that listens on loopback and never registers anywhere
-			// satisfies that without any outbound traffic; the test talks to
-			// the project only through the bridge.
-			Platforms: []binaryPlatformSection{{
-				Type: "cloud_web",
-				Options: map[string]any{
-					"transport": "gateway",
-					"token":     token,
-					"base_url":  "http://127.0.0.1:9",
-					"listen":    fmt.Sprintf("127.0.0.1:%d", gatewayPort),
-				},
-			}},
 		}},
 	}
 
@@ -252,7 +226,7 @@ func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]
 		agentType: agentType,
 		token:     token,
 		bridgeURL: wsURL,
-		run:       &binaryRun{bin: bin, cfgPath: cfgPath, home: home, workDir: workDir, logPath: logPath, cfg: cfg, ports: ports},
+		run:       &binaryRun{bin: bin, cfgPath: cfgPath, home: home, workDir: workDir, logPath: logPath, cfg: cfg, port: port},
 	}
 	t.Cleanup(func() {
 		env.stopBinary()
@@ -269,7 +243,7 @@ type binaryRun struct {
 	bin, cfgPath, home, workDir, logPath string
 	client                               *bbplatform.BridgeClient
 	cfg                                  binaryConfig
-	ports                                func(*testing.T) (int, int)
+	port                                 func(*testing.T) int
 	attempts                             int
 }
 
@@ -281,9 +255,8 @@ func (e *Env) startBinary() {
 	deadline := time.Now().Add(binaryStartTimeout)
 	for attempt := 1; attempt <= binaryPortAttempts; attempt++ {
 		if attempt > 1 {
-			bridge, gateway := r.ports(t)
+			bridge := r.port(t)
 			r.cfg.Bridge["port"] = bridge
-			r.cfg.Projects[0].Platforms[0].Options["listen"] = fmt.Sprintf("127.0.0.1:%d", gateway)
 			var buf bytes.Buffer
 			if err := toml.NewEncoder(&buf).Encode(r.cfg); err != nil {
 				t.Fatalf("blackbox: encode retry config: %v", err)

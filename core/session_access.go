@@ -13,7 +13,7 @@ func sessionActorAllowed(p Platform, key, userID string) bool {
 }
 
 func (e *Engine) platformForSessionKey(key string) Platform {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == extractPlatformName(key) {
 			return p
 		}
