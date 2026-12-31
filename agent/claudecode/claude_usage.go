@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,15 @@ const (
 	// Bound each teardown wait so a probe that ignores the closed terminal
 	// cannot keep the /usage handler past its budget.
 	claudeUsageCleanupWait = 2 * time.Second
+	// The pseudo-terminal's size. The Windows probe also emulates a screen of
+	// this size (see newClaudeUsageProbeTerminal).
+	claudeUsageRows = 40
+	claudeUsageCols = 120
+	// On Windows the probe's temp dir is removed in up to
+	// claudeUsageWorkDirRemoveAttempts tries. The delay between tries starts
+	// at claudeUsageWorkDirRemoveDelay and doubles, about 1.5 seconds in total.
+	claudeUsageWorkDirRemoveAttempts = 5
+	claudeUsageWorkDirRemoveDelay    = 100 * time.Millisecond
 )
 
 var (
@@ -102,7 +112,7 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("claudecode: create usage temp dir: %w", err)
 	}
-	defer os.RemoveAll(workDir)
+	defer removeClaudeUsageWorkDir(workDir)
 
 	args := []string{
 		"--tools", "",
@@ -140,7 +150,7 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 		close(processDone)
 	}()
 
-	terminal := newClaudeUsageTerminal()
+	terminal := newClaudeUsageProbeTerminal()
 	// readDone carries the reader's single result and may be consumed by the
 	// loop below; readerExited is closed when the reader returns, so cleanup can
 	// wait on it no matter who received from readDone.
@@ -307,6 +317,38 @@ func waitClaudeUsageProbeCleanup(p claudeUsagePTY, processDone, readerExited <-c
 	slog.Warn("claudecode: usage probe cleanup timed out",
 		"process_exited", processDone == nil, "reader_exited", readerExited == nil)
 	return false
+}
+
+// removeClaudeUsageWorkDir removes the probe's temp dir and logs a failure,
+// so a leaked directory is visible.
+//
+// One try is enough on Unix. Windows cannot remove a directory that a process
+// still uses as its working directory, and a killed process releases it only
+// some time after the kill returns, so the removal is retried there.
+func removeClaudeUsageWorkDir(dir string) {
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = claudeUsageWorkDirRemoveAttempts
+	}
+	if err := removeAllWithRetry(dir, os.RemoveAll, attempts, claudeUsageWorkDirRemoveDelay); err != nil {
+		slog.Warn("claudecode: remove usage probe temp dir", "dir", dir, "error", err)
+	}
+}
+
+// removeAllWithRetry calls remove(path) up to attempts times and returns the
+// last error. It sleeps between tries, starting at delay and doubling.
+func removeAllWithRetry(path string, remove func(string) error, attempts int, delay time.Duration) error {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+		if err = remove(path); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func isClaudeUsagePTYClosed(err error) bool {
@@ -690,6 +732,12 @@ type claudeUsageTerminal struct {
 	row   int
 	col   int
 
+	// width and height are zero unless the terminal emulates a fixed-size
+	// screen (see newClaudeUsageScreenTerminal); wrapPending is only used then.
+	width       int
+	height      int
+	wrapPending bool
+
 	escape      claudeUsageEscape
 	csi         [128]byte
 	csiLen      int
@@ -723,15 +771,16 @@ func (t *claudeUsageTerminal) Write(p []byte) {
 			i++
 		case '\r':
 			t.col = 0
+			t.wrapPending = false
 			i++
 		case '\n':
-			t.row++
-			t.ensureRow(t.row)
+			t.lineFeed()
 			i++
 		case '\b':
 			if t.col > 0 {
 				t.col--
 			}
+			t.wrapPending = false
 			i++
 		case '\t':
 			advance := 4 - (t.col % 4)
@@ -816,6 +865,11 @@ func (t *claudeUsageTerminal) consumeEscapeByte(b byte) {
 }
 
 func (t *claudeUsageTerminal) applyCSI(params string, final byte) {
+	if csiCancelsPendingWrap(final) {
+		t.wrapPending = false
+	}
+	defer t.clampCursorToScreen()
+
 	switch final {
 	case 'A', 'B', 'C', 'D':
 		n := parseCSIInt(params, 1)
@@ -866,11 +920,19 @@ func (t *claudeUsageTerminal) applyCSI(params string, final byte) {
 			t.lines[t.row] = nil
 			t.col = 0
 		}
+	case 'X':
+		t.eraseScreenChars(parseCSIInt(params, 1))
+	case 'd':
+		t.setScreenRow(parseCSIInt(params, 1) - 1)
 	default:
 	}
 }
 
 func (t *claudeUsageTerminal) writeRune(r rune) {
+	if t.width > 0 {
+		t.writeScreenRune(r)
+		return
+	}
 	if t.row >= maxTerminalRows || t.col >= maxTerminalCols {
 		return
 	}
@@ -885,7 +947,7 @@ const maxTerminalRows = 500
 const maxTerminalCols = 500
 
 func (t *claudeUsageTerminal) ensureRow(row int) {
-	if row >= maxTerminalRows {
+	if row >= maxTerminalRows || (t.height > 0 && row >= t.height) {
 		return
 	}
 	for len(t.lines) <= row {
