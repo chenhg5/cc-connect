@@ -1694,14 +1694,19 @@ func encodeClaudeProjectKey(absPath string) string {
 	if len(normalized) >= 2 && normalized[1] == ':' && normalized[0] >= 'a' && normalized[0] <= 'z' {
 		normalized = strings.ToUpper(normalized[:1]) + normalized[1:]
 	}
-	normalized = norm.NFC.String(normalized)
+	return projectKeyFromCleanPath(norm.NFC.String(normalized))
+}
 
+// projectKeyFromCleanPath replaces separators, punctuation and non-ASCII
+// characters of a cleaned path with hyphens. Backslashes are included because
+// filepath.Clean puts them back on Windows (#2891).
+func projectKeyFromCleanPath(normalized string) string {
 	// Build the encoded key character by character.
 	// Claude Code replaces path separators, special punctuation, and non-ASCII
 	// characters with hyphens when deriving the project directory name.
 	var result strings.Builder
 	for _, r := range normalized {
-		if r == '/' || r == ':' || r == '_' || r == ' ' || r == '~' || r == '.' || r == '@' {
+		if r == '/' || r == '\\' || r == ':' || r == '_' || r == ' ' || r == '~' || r == '.' || r == '@' {
 			result.WriteRune('-')
 		} else if r < 128 { // ASCII range (0-127)
 			result.WriteRune(r)
