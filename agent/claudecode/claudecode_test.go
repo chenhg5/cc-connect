@@ -456,6 +456,20 @@ func TestEncodeClaudeProjectKey(t *testing.T) {
 	}
 }
 
+// filepath.Clean returns backslashes on Windows only, so the cleaned path is
+// given here as Windows returns it and the case runs on every system (#2891).
+func TestProjectKeyFromCleanPath_WindowsBackslashes(t *testing.T) {
+	for _, tc := range []struct{ cleaned, want string }{
+		{`D:\work\项目\测试\demo_RX`, "D--work-------demo-RX"},
+		{`C:\Users\username\Documents`, "C--Users-username-Documents"},
+		{`\\server\share\项目`, "--server-share---"},
+	} {
+		if got := projectKeyFromCleanPath(tc.cleaned); got != tc.want {
+			t.Errorf("projectKeyFromCleanPath(%q) = %q, want %q", tc.cleaned, got, tc.want)
+		}
+	}
+}
+
 func TestEncodeClaudeProjectKey_NormalizesWorkDirVariants(t *testing.T) {
 	for _, tc := range []struct {
 		name, canonical, variant string
