@@ -29,7 +29,7 @@ type unixClaudeUsagePTY struct {
 }
 
 func startClaudeUsagePTY(cmd *exec.Cmd) (claudeUsagePTY, error) {
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 120})
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: claudeUsageRows, Cols: claudeUsageCols})
 	if err != nil {
 		return nil, err
 	}
