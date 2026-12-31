@@ -62,14 +62,14 @@ func parseUserLocalReference(raw, workspaceDir string) (*localReference, error) 
 		}
 		raw = match[2] + suffix
 	}
-	ref, ok := parseLocalReference(raw, workspaceDir)
+	ref, ok := parseLocalReference(raw, workspaceDir, false)
 	if !ok {
 		return nil, fmt.Errorf("cannot parse local reference")
 	}
 	return ref, nil
 }
 
-func parseLocalReference(raw, workspaceDir string) (*localReference, bool) {
+func parseLocalReference(raw, workspaceDir string, forDisplay bool) (*localReference, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || isWebURL(raw) || strings.HasPrefix(raw, "//") {
 		return nil, false
@@ -105,14 +105,21 @@ func parseLocalReference(raw, workspaceDir string) (*localReference, bool) {
 		ref.lineStart = atoiSafe(m[2])
 		ref.locationFormat = referenceLocationColonLine
 	}
+	windowsDisplay := forDisplay && filepath.Separator == '\\'
 	if strings.HasPrefix(pathPart, "file://") {
 		u, err := url.Parse(pathPart)
 		if err != nil || u.Path == "" {
 			return nil, false
 		}
 		pathPart = u.Path
+		// file:///C:/dir/file.go has a leading slash before the drive.
+		if windowsDisplay && u.Host == "" && strings.HasPrefix(pathPart, "/") && filepath.IsAbs(pathPart[1:]) {
+			pathPart = pathPart[1:]
+		}
 	}
-	if !looksLikeLocalPath(pathPart) {
+	if windowsDisplay && filepath.IsAbs(pathPart) {
+		pathPart = filepath.ToSlash(pathPart)
+	} else if !looksLikeLocalPath(pathPart) {
 		return nil, false
 	}
 	ref.pathOriginal = pathPart
@@ -132,7 +139,9 @@ func parseLocalReference(raw, workspaceDir string) (*localReference, bool) {
 			}
 		}
 	}
-	ref.kind = inferReferenceKind(ref)
+	// Rendering agent output must not contact a network share.
+	probe := !windowsDisplay || !strings.HasPrefix(ref.pathAbs, `\\`)
+	ref.kind = inferReferenceKind(ref, probe)
 	return ref, true
 }
 
@@ -143,7 +152,7 @@ func parseRenderableLocalReference(raw, workspaceDir string) (*localReference, b
 	if reBareNumericValue.MatchString(strings.TrimSpace(raw)) || looksLikeSlashCommand(raw) {
 		return nil, false
 	}
-	return parseLocalReference(raw, workspaceDir)
+	return parseLocalReference(raw, workspaceDir, true)
 }
 
 // looksLikeSlashCommand protects command-shaped text from the local-reference
@@ -168,11 +177,11 @@ func looksLikeSlashCommand(raw string) bool {
 	return true
 }
 
-func inferReferenceKind(ref *localReference) referenceKind {
+func inferReferenceKind(ref *localReference, probe bool) referenceKind {
 	if ref == nil {
 		return referenceKindUnknown
 	}
-	if ref.pathAbs != "" {
+	if probe && ref.pathAbs != "" {
 		if info, err := os.Stat(ref.pathAbs); err == nil {
 			if info.IsDir() {
 				return referenceKindDir

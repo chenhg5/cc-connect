@@ -27,10 +27,20 @@ var (
 	reFenceBlock      = regexp.MustCompile("(?s)```.*?```")
 	reInlineCodeSpan  = regexp.MustCompile("`([^`\n]+)`")
 	reBareURL         = regexp.MustCompile(`https?://[^\s<>()]+`)
-	reAbsOrFileRef    = regexp.MustCompile(`file:///[^\s` + "`" + `<>\[\](),，、;；。！？!?]+|/[^\s` + "`" + `<>\[\](),，、;；。！？!?]+`)
+	reAbsOrFileRef    = regexp.MustCompile(absoluteReferencePattern())
 	reRelativeRef     = regexp.MustCompile(`(?:\.\.?/|[A-Za-z0-9_.-]+/)[^\s` + "`" + `<>\[\](),，、;；。！？!?]+`)
 	reBasenameFileRef = regexp.MustCompile(`\b[A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+(?:#L\d+(?:C\d+)?|:\d+(?::\d+)?|:\d+-\d+)?\b`)
 )
+
+func absoluteReferencePattern() string {
+	const body = `[^\s` + "`" + `<>\[\](),，、;；。！？!?]+`
+	if filepath.Separator == '\\' {
+		// Consume the volume with the path, before a slash or basename can
+		// be mistaken for a separate reference.
+		return `(?:file:///|/|[A-Za-z]:[\\/]|\\\\[\pL\pN_-][\pL\pN_.-]*\\)` + body
+	}
+	return `(?:file:///|/)` + body
+}
 
 func DefaultReferenceRenderCfg() ReferenceRenderCfg {
 	return ReferenceRenderCfg{
@@ -246,7 +256,7 @@ func replaceMarkdownLinks(text string, replacements *[]placeholderReplacement, w
 		if m[6] >= 0 {
 			suffix = text[m[6]:m[7]]
 		}
-		ref, ok := parseLocalReference(target+suffix, workspaceDir)
+		ref, ok := parseLocalReference(target+suffix, workspaceDir, true)
 		if !ok {
 			out.WriteString(text[m[0]:m[1]])
 			last = m[1]
@@ -280,6 +290,17 @@ func replaceLocalReferenceCandidates(text string, re *regexp.Regexp, replacement
 			out.WriteString(token)
 			last = m[1]
 			continue
+		}
+		if re == reAbsOrFileRef && filepath.Separator == '\\' && (filepath.IsAbs(token) || strings.HasPrefix(token, "file:///")) {
+			// Leave punctuation outside the rendered path and its line number.
+			if !strings.HasSuffix(token, "..") {
+				token = strings.TrimSuffix(token, ".")
+			}
+			token = strings.TrimRight(token, `:"`)
+			if m[0] > 0 && text[m[0]-1] == '\'' {
+				token = strings.TrimSuffix(token, "'")
+			}
+			m[1] = m[0] + len(token)
 		}
 		ref, ok := parseRenderableLocalReference(token, workspaceDir)
 		if !ok {

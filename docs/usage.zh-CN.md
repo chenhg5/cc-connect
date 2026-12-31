@@ -720,6 +720,8 @@ enclosure_style = "code"
 - Markdown 本地文件链接
 - Claude 风格的反引号绝对路径引用
 
+在 Windows 上，`C:\work\repo\src\app.ts:42`、`C:/work/repo/src/app.ts:42` 和 `file:///C:/work/repo/src/app.ts:42` 都可以识别。工作目录为 `C:\work\repo` 且 `display_path = "relative"` 时，三者均显示为 `src/app.ts:42`。路径含空格时请用反引号包裹。渲染 UNC 路径（如 `\\files\share\src\app.ts`）时不会访问共享目录，可用结尾的反斜杠标明目录。
+
 ### 行为说明
 
 - 只处理 Agent 输出：
