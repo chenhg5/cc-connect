@@ -2482,9 +2482,7 @@ func TestProcessInteractiveEvents_CardProgressDoesNotSpamFallbackWhenCardFails(t
 }
 
 func TestProcessInteractiveEvents_FinalReplyUsesWorkspaceForReferenceRendering(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
+	workspace := t.TempDir()
 	p := &stubPlatformEngine{n: "feishu"}
 	a := &namedStubModelModeAgent{name: "codex"}
 	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
@@ -2503,13 +2501,13 @@ func TestProcessInteractiveEvents_FinalReplyUsesWorkspaceForReferenceRendering(t
 		agentSession: agentSession,
 		platform:     p,
 		replyCtx:     "ctx-relative",
-		workspaceDir: "/root/code",
+		workspaceDir: workspace,
 	}
 	e.interactiveStates[sessionKey] = state
 
 	agentSession.events <- Event{
 		Type:    EventResult,
-		Content: "/root/code/demo-repo/src/services/user_profile_service.ts:42",
+		Content: referenceTestToken(filepath.Join(workspace, "demo-repo", "src", "services", "user_profile_service.ts") + ":42"),
 		Done:    true,
 	}
 
@@ -19715,9 +19713,8 @@ func cardReferenceTestConfig() ReferenceRenderCfg {
 // TransformLocalReferences: thinking, tool steps and the final reply kept
 // their full local paths.
 func TestProcessInteractiveEvents_RichCardRendersLocalReferences(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
+	workspace := t.TempDir()
+	file := filepath.Join(workspace, "demo", "src", "app.ts")
 	p := &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
 	e.SetReferenceConfig(cardReferenceTestConfig())
@@ -19728,19 +19725,19 @@ func TestProcessInteractiveEvents_RichCardRendersLocalReferences(t *testing.T) {
 	sessionKey := "feishu:user-rich-refs"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s-rich-refs")
-	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-refs", workspaceDir: "/root/code"}
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-refs", workspaceDir: workspace}
 	e.interactiveStates[sessionKey] = state
 
-	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
-	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
-	agentSession.events <- Event{Type: EventText, Content: "edited /root/code/demo/src/app.ts:42"}
-	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+	agentSession.events <- Event{Type: EventThinking, Content: "look at " + referenceTestToken(file+":42")}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: referenceTestToken(file)}
+	agentSession.events <- Event{Type: EventText, Content: "edited " + referenceTestToken(file+":42")}
+	agentSession.events <- Event{Type: EventResult, Content: "edited " + referenceTestToken(file+":42"), Done: true}
 
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-refs", time.Now(), nil, nil, state.replyCtx, 0)
 
 	starts, streams, updates, _ := p.snapshot()
 	all := strings.Join(append(append(starts, streams...), updates...), "\n")
-	if strings.Contains(all, "/root/code") {
+	if strings.Contains(filepath.ToSlash(all), filepath.ToSlash(workspace)) {
 		t.Fatalf("rich card leaked the local workspace path: %q", all)
 	}
 	if last := updates[len(updates)-1]; !strings.Contains(last, "demo/src/app.ts:42") {
@@ -19762,9 +19759,8 @@ func (p *recordingStepsRichCardPlatform) BuildRichCard(status CardStatus, title 
 }
 
 func TestProcessInteractiveEvents_RichCardRendersToolStepReferences(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
+	workspace := t.TempDir()
+	file := filepath.Join(workspace, "demo", "src", "app.ts")
 	p := &recordingStepsRichCardPlatform{stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
 	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
 	e.SetReferenceConfig(cardReferenceTestConfig())
@@ -19775,11 +19771,11 @@ func TestProcessInteractiveEvents_RichCardRendersToolStepReferences(t *testing.T
 	sessionKey := "feishu:user-rich-steps"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s-rich-steps")
-	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-steps", workspaceDir: "/root/code"}
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-steps", workspaceDir: workspace}
 	e.interactiveStates[sessionKey] = state
 
-	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
-	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventThinking, Content: "look at " + referenceTestToken(file+":42")}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: referenceTestToken(file)}
 	agentSession.events <- Event{Type: EventResult, Content: "done", Done: true}
 
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-steps", time.Now(), nil, nil, state.replyCtx, 0)
@@ -19790,16 +19786,15 @@ func TestProcessInteractiveEvents_RichCardRendersToolStepReferences(t *testing.T
 		t.Fatal("no tool steps reached the rich card")
 	}
 	for _, s := range p.steps {
-		if strings.Contains(s.Summary, "/root/code") {
+		if strings.Contains(filepath.ToSlash(s.Summary), filepath.ToSlash(workspace)) {
 			t.Fatalf("tool step %q leaked the local workspace path: %q", s.Name, s.Summary)
 		}
 	}
 }
 
 func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
+	workspace := t.TempDir()
+	file := filepath.Join(workspace, "demo", "src", "app.ts")
 	card := &recordingStreamCard{}
 	p := &recordingStreamCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, card: card}
 	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
@@ -19808,17 +19803,17 @@ func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing
 	sessionKey := "feishu:user-stream-refs"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s-stream-refs")
-	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-stream-refs", workspaceDir: "/root/code"}
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-stream-refs", workspaceDir: workspace}
 	e.interactiveStates[sessionKey] = state
 
-	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
-	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
-	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+	agentSession.events <- Event{Type: EventThinking, Content: "look at " + referenceTestToken(file+":42")}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: referenceTestToken(file)}
+	agentSession.events <- Event{Type: EventResult, Content: "edited " + referenceTestToken(file+":42"), Done: true}
 
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-stream-refs", time.Now(), nil, nil, state.replyCtx, 0)
 
 	got := card.finalContent()
-	if strings.Contains(got, "/root/code") {
+	if strings.Contains(filepath.ToSlash(got), filepath.ToSlash(workspace)) {
 		t.Fatalf("streaming card leaked the local workspace path: %q", got)
 	}
 	if !strings.Contains(got, "demo/src/app.ts:42") {

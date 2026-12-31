@@ -70,9 +70,6 @@ func TestTransformLocalReferences_PreservesInlineCodePathRange(t *testing.T) {
 }
 
 func TestTransformLocalReferences_PreservesWebMarkdownLinksAfterInlineCodeReference(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
 	cfg := ReferenceRenderCfg{
 		NormalizeAgents: []string{"claudecode"},
 		RenderPlatforms: []string{"feishu"},
@@ -80,8 +77,9 @@ func TestTransformLocalReferences_PreservesWebMarkdownLinksAfterInlineCodeRefere
 		MarkerStyle:     "emoji",
 		EnclosureStyle:  "code",
 	}
-	input := "`/root/code/.claude/settings.json:5-10`\n[OpenAI](https://openai.com/)"
-	got := TransformLocalReferences(input, cfg, "claudecode", "feishu", "/root/code")
+	workspace := t.TempDir()
+	input := "`" + filepath.Join(workspace, ".claude", "settings.json") + ":5-10`\n[OpenAI](https://openai.com/)"
+	got := TransformLocalReferences(input, cfg, "claudecode", "feishu", workspace)
 	want := "📄 `.claude/settings.json:5-10`\n[OpenAI](https://openai.com/)"
 	if got != want {
 		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
@@ -103,10 +101,16 @@ func TestTransformLocalReferences_SmartDisplayFallsBackOnBasenameCollision(t *te
 	}
 }
 
-func TestTransformLocalReferences_RelativeDisplayUsesWorkspace(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+// Use the same inline-code syntax as agent replies for paths containing spaces.
+func referenceTestToken(path string) string {
+	if strings.ContainsAny(path, " \t") {
+		return "`" + path + "`"
 	}
+	return path
+}
+
+func TestTransformLocalReferences_RelativeDisplayUsesWorkspace(t *testing.T) {
+	workspace := t.TempDir()
 	cfg := ReferenceRenderCfg{
 		NormalizeAgents: []string{"codex"},
 		RenderPlatforms: []string{"feishu"},
@@ -114,10 +118,76 @@ func TestTransformLocalReferences_RelativeDisplayUsesWorkspace(t *testing.T) {
 		MarkerStyle:     "emoji",
 		EnclosureStyle:  "code",
 	}
-	got := TransformLocalReferences("Look at /root/code/demo/src/app.ts:42:7", cfg, "codex", "feishu", "/root/code/demo")
-	want := "📄 `src/app.ts:42:7`"
-	if !strings.Contains(got, want) {
-		t.Fatalf("TransformLocalReferences() = %q, want substring %q", got, want)
+	file := filepath.Join(workspace, "src", "app.ts")
+	got := TransformLocalReferences("Look at "+referenceTestToken(file+":42:7"), cfg, "codex", "feishu", workspace)
+	want := "Look at 📄 `src/app.ts:42:7`"
+	if got != want {
+		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
+	}
+}
+
+func TestTransformLocalReferences_WindowsAbsolutePaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows drive paths")
+	}
+	cfg := ReferenceRenderCfg{
+		NormalizeAgents: []string{"all"},
+		RenderPlatforms: []string{"all"},
+		DisplayPath:     "relative",
+		MarkerStyle:     "none",
+		EnclosureStyle:  "none",
+	}
+	workspace := `C:\work\repo`
+	for _, tc := range []struct {
+		input, want string
+	}{
+		{`See C:\work\repo\src\app.ts:42`, "See src/app.ts:42"},
+		{"See c:/work/repo/src/app.ts#L3C2", "See src/app.ts#L3C2"},
+		{"See [code](C:/work/repo/src/app.ts):3", "See src/app.ts:3"},
+		{"See file:///C:/work/repo/src/app.ts:5-9", "See src/app.ts:5-9"},
+		{"See `C:\\work\\repo\\two words.txt`", "See two words.txt"},
+		{`See C:\work\repo\docs\`, "See docs/"},
+		{`See C:\work\repo2\app.ts`, "See C:/work/repo2/app.ts"},
+		{"https://example.com/C:/work/repo/app.ts", "https://example.com/C:/work/repo/app.ts"},
+		{"See `C:/work/repo/src/main.go:10` and C:/work/repo/src/test.go", "See src/main.go:10 and src/test.go"},
+		{`/show C:\work\repo\src\app.ts`, `/show C:\work\repo\src\app.ts`},
+	} {
+		got := TransformLocalReferences(tc.input, cfg, "codex", "feishu", workspace)
+		if got != tc.want {
+			t.Errorf("TransformLocalReferences(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestTransformLocalReferences_WindowsPathPunctuation(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows drive paths")
+	}
+	cfg := ReferenceRenderCfg{
+		NormalizeAgents: []string{"all"}, RenderPlatforms: []string{"all"},
+		DisplayPath: "relative", MarkerStyle: "emoji", EnclosureStyle: "code",
+	}
+	input := `See C:\work\repo\app.ts:42. Also "C:/work/repo/b.go:9" and 'C:/work/repo/c.go'.`
+	want := "See 📄 `app.ts:42`. Also \"📄 `b.go:9`\" and '📄 `c.go`'."
+	got := TransformLocalReferences(input, cfg, "codex", "feishu", `C:\work\repo`)
+	if got != want {
+		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
+	}
+}
+
+func TestTransformLocalReferences_WindowsSharePaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows UNC paths")
+	}
+	cfg := ReferenceRenderCfg{
+		NormalizeAgents: []string{"all"}, RenderPlatforms: []string{"all"},
+		DisplayPath: "relative", MarkerStyle: "emoji", EnclosureStyle: "none",
+	}
+	input := `See \\files.invalid\share\project\src\app.ts:42 and \\files.invalid\share\project\docs\`
+	want := "See 📄 src/app.ts:42 and 📁 docs/"
+	got := TransformLocalReferences(input, cfg, "codex", "feishu", `\\files.invalid\share\project`)
+	if got != want {
+		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
 	}
 }
 
@@ -138,9 +208,6 @@ func TestTransformLocalReferences_RelativeInputIsNotSplitByAbsoluteMatcher(t *te
 }
 
 func TestTransformLocalReferences_ChineseListSeparatorsDoNotMergeCandidates(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
 	workspace := t.TempDir()
 	filePath := filepath.Join(workspace, "demo-repo", "README")
 	profileDir := filepath.Join(workspace, "demo-repo", "src", "components", "profile")
@@ -165,7 +232,7 @@ func TestTransformLocalReferences_ChineseListSeparatorsDoNotMergeCandidates(t *t
 		MarkerStyle:     "emoji",
 		EnclosureStyle:  "code",
 	}
-	input := "第 1 步：正在处理路径 demo-repo/README、" + profileDir + "、" + profileExtDir + "、" + specDir + "。"
+	input := "第 1 步：正在处理路径 demo-repo/README、" + referenceTestToken(profileDir) + "、" + referenceTestToken(profileExtDir) + "、" + referenceTestToken(specDir) + "。"
 	got := TransformLocalReferences(input, cfg, "claudecode", "feishu", workspace)
 	want := "第 1 步：正在处理路径 📄 `demo-repo/README`、📁 `demo-repo/src/components/profile/`、📁 `demo-repo/src/components/profile.ts/`、📁 `demo-repo/docs/spec.v1/`。"
 	if got != want {
@@ -174,9 +241,6 @@ func TestTransformLocalReferences_ChineseListSeparatorsDoNotMergeCandidates(t *t
 }
 
 func TestTransformLocalReferences_ExistingDirectoryWithoutTrailingSlashIsDir(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
 	workspace := t.TempDir()
 	dirPath := filepath.Join(workspace, "demo-repo", "src", "components")
 	if err := os.MkdirAll(dirPath, 0o755); err != nil {
@@ -190,7 +254,7 @@ func TestTransformLocalReferences_ExistingDirectoryWithoutTrailingSlashIsDir(t *
 		MarkerStyle:     "emoji",
 		EnclosureStyle:  "code",
 	}
-	got := TransformLocalReferences("Dir "+dirPath, cfg, "codex", "feishu", workspace)
+	got := TransformLocalReferences("Dir "+referenceTestToken(dirPath), cfg, "codex", "feishu", workspace)
 	want := "Dir 📁 `demo-repo/src/components/`"
 	if got != want {
 		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
@@ -198,9 +262,6 @@ func TestTransformLocalReferences_ExistingDirectoryWithoutTrailingSlashIsDir(t *
 }
 
 func TestTransformLocalReferences_WorkspaceRootDisplaysAsRelativeRoot(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
 	workspace := t.TempDir()
 	cfg := ReferenceRenderCfg{
 		NormalizeAgents: []string{"codex"},
@@ -209,7 +270,7 @@ func TestTransformLocalReferences_WorkspaceRootDisplaysAsRelativeRoot(t *testing
 		MarkerStyle:     "emoji",
 		EnclosureStyle:  "code",
 	}
-	got := TransformLocalReferences("Root "+workspace, cfg, "codex", "feishu", workspace)
+	got := TransformLocalReferences("Root "+referenceTestToken(workspace), cfg, "codex", "feishu", workspace)
 	want := "Root 📁 `./`"
 	if got != want {
 		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
@@ -217,9 +278,6 @@ func TestTransformLocalReferences_WorkspaceRootDisplaysAsRelativeRoot(t *testing
 }
 
 func TestTransformLocalReferences_UnknownNoExtPathKeepsNoMarker(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
 	workspace := t.TempDir()
 	unknown := filepath.Join(workspace, "mysterypath")
 	cfg := ReferenceRenderCfg{
@@ -229,7 +287,7 @@ func TestTransformLocalReferences_UnknownNoExtPathKeepsNoMarker(t *testing.T) {
 		MarkerStyle:     "emoji",
 		EnclosureStyle:  "code",
 	}
-	got := TransformLocalReferences("Unknown "+unknown, cfg, "codex", "feishu", workspace)
+	got := TransformLocalReferences("Unknown "+referenceTestToken(unknown), cfg, "codex", "feishu", workspace)
 	want := "Unknown `mysterypath`"
 	if got != want {
 		t.Fatalf("TransformLocalReferences() = %q, want %q", got, want)
@@ -237,9 +295,6 @@ func TestTransformLocalReferences_UnknownNoExtPathKeepsNoMarker(t *testing.T) {
 }
 
 func TestTransformLocalReferences_PreservesSlashCommandsAndStillRendersAbsolutePaths(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("TransformLocalReferences path handling assumes Unix separators")
-	}
 	cfg := ReferenceRenderCfg{
 		NormalizeAgents: []string{"codex"},
 		RenderPlatforms: []string{"feishu"},

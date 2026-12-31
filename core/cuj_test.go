@@ -2926,7 +2926,7 @@ type referenceRenderCUJAgent struct{ *cujAgent }
 
 func (a *referenceRenderCUJAgent) Name() string { return "codex" }
 
-// CUJ-I5: across three replies, local files remain distinct, report values
+// CUJ-I5: across replies, local files remain distinct, report values
 // remain readable, and the user can copy commands and web links unchanged.
 func TestCUJ_I5_LocalReferencesPreserveReplyContent(t *testing.T) {
 	platform := &stubPlatformEngine{n: "feishu"}
@@ -2942,6 +2942,7 @@ func TestCUJ_I5_LocalReferencesPreserveReplyContent(t *testing.T) {
 		{"`a.go` b.go c.go", "📄 `a.go` 📄 `b.go` 📄 `c.go`"},
 		{"参考 `report.md`: 23.34 9/28 170,851.78", "参考 📄 `report.md`: 23.34 9/28 170,851.78"},
 		{"Run `/new investigate` then https://example.com/one https://example.com/two", "Run `/new investigate` then https://example.com/one https://example.com/two"},
+		{"Edit " + referenceTestToken(filepath.Join(t.TempDir(), "src", "app.ts")+":42"), "Edit 📄 `app.ts:42`"},
 	}
 	for i, reply := range replies {
 		if i == 0 {
