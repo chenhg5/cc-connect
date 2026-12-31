@@ -903,11 +903,13 @@ func TestHandleLine_ResumeTranscriptReplayEventsAreAbsorbed(t *testing.T) {
 }
 
 // Regression: on CLI versions that do not emit the synthetic aggregate
-// result, the real turn's system/init (emitted after Send) ends the replay
-// absorption window. Startup init arriving before Send is absorbed.
+// result, the real turn's system/init (resolved model, after Send) ends the
+// replay absorption window. The replay's initial system/init carries
+// model="unknown" and must be absorbed even when it arrives after Send.
 func TestHandleLine_ResumeReplayEndsAtRealTurnInit(t *testing.T) {
 	s := testResumedSessionWithEvents(t, "sid-resume")
-	s.handleLine(`{"type":"system","subtype":"init","session_id":"sid-resume","model":"hy4flash"}`)
+	s.resumeTurnSent.Store(true)
+	s.handleLine(`{"type":"system","subtype":"init","session_id":"sid-resume","model":"unknown"}`)
 	s.handleLine(`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}]}}`)
 	select {
 	case ev := <-s.events:
@@ -915,8 +917,7 @@ func TestHandleLine_ResumeReplayEndsAtRealTurnInit(t *testing.T) {
 	default:
 	}
 
-	s.resumeTurnSent.Store(true)
-	s.handleLine(`{"type":"system","subtype":"init","session_id":"sid-resume","model":"hy4flash"}`)
+	s.handleLine(`{"type":"system","subtype":"init","session_id":"sid-resume","model":"hy4.1-flash"}`)
 	s.handleLine(`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"text","text":"fresh answer"}]}}`)
 	if s.resumeReplayAbsorbing.Load() {
 		t.Fatal("replay absorption did not end at the real turn init")
@@ -933,5 +934,71 @@ func TestHandleLine_ResumeReplayEndsAtRealTurnInit(t *testing.T) {
 	case ev := <-s.events:
 		t.Fatalf("unexpected extra event: %+v", ev)
 	default:
+	}
+}
+
+// Regression: CLI 2.192.0 with an initialize capabilities control_request
+// emits TWO system/init events on --resume: one with model="unknown" at the
+// start of transcript replay (before hundreds of historical events), and a
+// second with the resolved model at the start of the real turn, after the
+// synthetic aggregate result. Treating the first init as the boundary leaked
+// the whole replay into Feishu process cards on the 3.6 MB stg-cicd session.
+// This test mirrors both the small-session and large-session CLI captures.
+func TestHandleLine_ResumeReplayWithDoubleInit(t *testing.T) {
+	s := testResumedSessionWithEvents(t, "sid-resume")
+	s.resumeTurnSent.Store(true)
+
+	replay := []string{
+		`{"type":"control_response","response":{"subtype":"success","request_id":"cc-connect-init-capabilities"}}`,
+		`{"type":"system","subtype":"init","session_id":"sid-resume","model":"unknown","permissionMode":"bypassPermissions"}`,
+		`{"type":"user","session_id":"sid-resume","message":{"role":"user","content":[{"type":"text","text":"old prompt"}]},"_requestId":"req-historical"}`,
+		`{"type":"file-history-snapshot","session_id":"sid-resume","messageId":"old-msg"}`,
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"thinking","thinking":"old thought"}]},"_requestId":"req-historical"}`,
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"echo old"}}]},"_requestId":"req-historical"}`,
+		`{"type":"user","session_id":"sid-resume","message":{"role":"user","content":[{"type":"tool_result","content":"old output","is_error":false}]},"_requestId":"req-historical"}`,
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"text","text":"days-old reply"}]},"_requestId":"req-historical"}`,
+		`{"type":"system","subtype":"usage_update","session_id":"sid-resume","usage":{"input_tokens":4400582,"output_tokens":16259}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-resume","duration_ms":2237,"duration_api_ms":0,"num_turns":204,"total_cost_usd":0,"usage":{"input_tokens":4400582,"output_tokens":16259},"permission_denials":[]}`,
+	}
+	for _, line := range replay {
+		s.handleLine(line)
+	}
+	if s.resumeReplayAbsorbing.Load() {
+		t.Fatal("replay absorption did not end at synthetic result after double init")
+	}
+	select {
+	case ev := <-s.events:
+		t.Fatalf("resume replay event leaked: %+v", ev)
+	default:
+	}
+	if u := s.GetContextUsage(); u != nil {
+		t.Fatalf("replayed usage leaked: %+v", u)
+	}
+
+	live := []string{
+		`{"type":"system","subtype":"init","session_id":"sid-resume","model":"hy4.1-flash"}`,
+		`{"type":"system","subtype":"status","session_id":"sid-resume","_requestId":"req-live"}`,
+		`{"type":"assistant","session_id":"sid-resume","message":{"role":"assistant","content":[{"type":"text","text":"live summary"}]},"_requestId":"req-live"}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"live summary","session_id":"sid-resume","duration_ms":6663,"duration_api_ms":6663,"num_turns":207,"total_cost_usd":0,"usage":{"input_tokens":10,"output_tokens":2},"permission_denials":[]}`,
+	}
+	for _, line := range live {
+		s.handleLine(line)
+	}
+	var gotEstablish, gotText, gotResult bool
+	for len(s.events) > 0 {
+		ev := <-s.events
+		switch {
+		case ev.Type == core.EventText && ev.Content == "" && ev.SessionID == "sid-resume":
+			gotEstablish = true
+		case ev.Type == core.EventText && ev.Content == "live summary":
+			gotText = true
+		case ev.Type == core.EventResult && ev.Done && ev.Content == "live summary":
+			gotResult = true
+		default:
+			t.Errorf("unexpected live event: %+v", ev)
+		}
+	}
+	if !gotEstablish || !gotText || !gotResult {
+		t.Fatalf("live turn lost: establish=%v text=%v result=%v", gotEstablish, gotText, gotResult)
 	}
 }

@@ -433,15 +433,27 @@ func (s *session) handleLine(line string) {
 // the first user message of the current turn; forwarding them re-renders
 // days-old process cards and replies in the IM.
 //
-// The absorption window ends at whichever SDK signal arrives first:
-//   - system/init after Send(): CodeBuddy emits init at the start of the
-//     real user turn (verified on 2.172.1 and 2.192.0); replay never
-//     contains an init event.
-//   - the synthetic aggregate result (isResumeReplayResult): marks the end
-//     of transcript replay when no init follows.
+// Verified on CLI 2.192.0 with both a 9 KB and a 3.6 MB (207-turn)
+// transcript, when cc-connect declares capabilities via an initialize
+// control_request at startup:
 //
-// Both boundary events are dropped. Returns true when the event was
-// absorbed and must not be processed further.
+//	control_response (initialize)
+//	system/init model="unknown"          <- replay starts
+//	historical user/assistant/tool_* ... <- replay body
+//	result (duration_api_ms=0, empty)    <- synthetic replay end
+//	system/init model=<resolved>         <- real user turn starts
+//
+// Without the initialize control_request no replay happens, and the single
+// system/init carries the resolved model. Thus replay init is identified by
+// model="unknown" and the real turn init by a resolved model after Send().
+//
+// The absorption window ends at whichever SDK signal arrives first:
+//   - the synthetic aggregate result (isResumeReplayResult): definitive
+//     end of transcript replay (dropped).
+//   - system/init with a resolved model after Send(): start of the real
+//     user turn (passed through).
+//
+// Returns true when the event was absorbed and must not be processed.
 func (s *session) absorbResumeReplay(raw map[string]any, eventType string) bool {
 	if !s.resumeReplayAbsorbing.Load() {
 		return false
@@ -451,8 +463,10 @@ func (s *session) absorbResumeReplay(raw map[string]any, eventType string) bool 
 		return true
 	}
 	if eventType == "system" && resultSubtype(raw) == "init" && s.resumeTurnSent.Load() {
-		s.endResumeReplay("turn init", s.resumeReplayDropped.Load())
-		return false
+		if model, _ := raw["model"].(string); model != "" && model != "unknown" {
+			s.endResumeReplay("turn init", s.resumeReplayDropped.Load())
+			return false
+		}
 	}
 	s.resumeReplayDropped.Add(1)
 	return true
