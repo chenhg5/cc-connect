@@ -1,3 +1,5 @@
+//go:build !no_antigravity
+
 package main
 
 import (

@@ -35,10 +35,13 @@ PLATFORMS := \
 #   make build EXCLUDE=discord,dingtalk,qq,qqbot,line
 # ---------------------------------------------------------------------------
 
-ALL_AGENTS    := acp antigravity claudecode codex copilot cursor devin gemini iflow kimi opencode pi qoder tmux
-ALL_PLATFORMS := feishu telegram discord slack dingtalk wecom weixin qq qqbot line weibo max matrix webex wps-agentspace tuitui
+# Single source of truth for the plugin lists. Names are written with the same
+# separator the build tags use (underscores), so `filter-out` against user input
+# cannot silently miss an entry. Platforms whose registered name contains a
+# hyphen (wps-agentspace, wps-xiezuo) are listed with an underscore here; the
+# tags derived from this list are what the plugin_*.go files actually gate on.
 ALL_AGENTS    := acp antigravity claudecode codex copilot cursor devin gemini iflow kimi opencode pi qoder reasonix tmux
-ALL_PLATFORMS := feishu telegram discord slack dingtalk wecom weixin qq qqbot line weibo max matrix webex cloud_web tuitui googlechat
+ALL_PLATFORMS := cloud_web dingtalk discord feishu googlechat line matrix max qq qqbot slack telegram tuitui webex wecom weibo weixin wps_agentspace wps_xiezuo yuanbao
 ALL_EXTRAS    := web
 
 COMMA := ,
@@ -46,13 +49,23 @@ COMMA := ,
 # Compute exclusion tags from AGENTS / PLATFORMS_INCLUDE / EXCLUDE variables
 _EXCLUDE_TAGS :=
 
-# Normalize comma-separated user input into the form used by ALL_AGENTS /
-# ALL_PLATFORMS (space-separated, dashes folded to underscores). Without
-# the dash→underscore fold, an agent registered under a hyphenated name
-# (e.g. AGENTS=foo-bar with build tag `no_foo_bar`) would fail to match
-# `foo_bar` in the ALL list and silently emit `no_foo_bar` via filter-out
-# — excluding the very plugin the user asked to include.
+# Normalize comma-separated user input into the form used by ALL_AGENTS and
+# ALL_PLATFORMS: space-separated with dashes folded to underscores. Both lists
+# already use underscores, and this lets operators type the registered name
+# (`wps-agentspace`) as well as the tag form (`wps_agentspace`). Without the
+# fold, `PLATFORMS_INCLUDE=wps-agentspace` would fail to match `wps_agentspace`
+# and `filter-out` would silently emit `no_wps_agentspace` — excluding the very
+# plugin that was asked for.
 _normalize = $(subst -,_,$(subst $(COMMA), ,$(1)))
+
+# Warn when user input names an agent/platform that is not in the lists above.
+# Drifting lists used to fail silently (the requested plugin was dropped from a
+# PLATFORMS_INCLUDE build, or an EXCLUDE was ignored); make it loud instead.
+# EXCLUDE may name either kind, so it is checked against both lists.
+_KNOWN_PLUGINS := $(sort $(ALL_AGENTS) $(ALL_PLATFORMS))
+_unknown_agents    = $(filter-out $(ALL_AGENTS),$(call _normalize,$(AGENTS)))
+_unknown_platforms = $(filter-out $(ALL_PLATFORMS),$(call _normalize,$(PLATFORMS_INCLUDE)))
+_unknown_excludes  = $(filter-out $(_KNOWN_PLUGINS),$(call _normalize,$(EXCLUDE)))
 
 ifdef AGENTS
   _WANTED_AGENTS := $(call _normalize,$(AGENTS))
@@ -70,12 +83,17 @@ ifdef EXCLUDE
   _EXCLUDE_TAGS += $(addprefix no_,$(call _normalize,$(EXCLUDE)))
 endif
 
-ifdef NO_WEB
-  _EXCLUDE_TAGS += no_web
-endif
+# Target-specific extras (build-noweb adds no_web). Recursively expanded — note
+# `=` not `:=` — so target-specific assignments are visible at recipe time, and
+# `$(sort ...)` dedupes so NO_WEB=1 on build-noweb is not a duplicate tag.
+_EXTRA_TAGS  = $(if $(NO_WEB),no_web,)
+_ALL_TAGS    = $(sort $(_EXCLUDE_TAGS) $(_EXTRA_TAGS) goolm)
+_TAGS_FLAG   = $(if $(strip $(_ALL_TAGS)),-tags '$(strip $(_ALL_TAGS))',)
 
-_BUILD_TAGS := $(strip $(_EXCLUDE_TAGS) goolm)
-_TAGS_FLAG  := $(if $(_BUILD_TAGS),-tags '$(_BUILD_TAGS)',)
+_UNDECLARED := $(strip $(if $(AGENTS),$(_unknown_agents)) $(if $(PLATFORMS_INCLUDE),$(_unknown_platforms)) $(if $(EXCLUDE),$(_unknown_excludes)))
+ifneq ($(_UNDECLARED),)
+$(warning unknown agent/platform in AGENTS/PLATFORMS_INCLUDE/EXCLUDE: $(_UNDECLARED) — add it to ALL_AGENTS/ALL_PLATFORMS in the Makefile)
+endif
 
 .PHONY: build run clean test test-fast test-full test-smoke test-e2e test-release test-release-local test-blackbox-smoke test-release-smoke test-performance pre-test lint release release-all web
 
@@ -86,8 +104,13 @@ web:
 build: web
 	go build $(_TAGS_FLAG) -ldflags "$(LDFLAGS)" -o $(APP) $(CMD)
 
+# Keep the web assets out of the binary without discarding the AGENTS /
+# PLATFORMS_INCLUDE / EXCLUDE selection: `no_web` has to travel in the same
+# -tags value as the exclusion tags, because a repeated -tags flag replaces the
+# earlier one instead of adding to it.
+build-noweb: _EXTRA_TAGS := no_web
 build-noweb:
-	go build $(_TAGS_FLAG) -tags 'no_web' -ldflags "$(LDFLAGS)" -o $(APP) $(CMD)
+	go build $(_TAGS_FLAG) -ldflags "$(LDFLAGS)" -o $(APP) $(CMD)
 
 run: build
 	./$(APP)
