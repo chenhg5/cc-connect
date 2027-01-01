@@ -22570,7 +22570,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	sendDone := make(chan error)
 	stopped := make(chan struct{})
 	closeAndUnlock := func() {
-		agentSession.Close()
+		_ = agentSession.Close()
 		session.Unlock(lockGen)
 	}
 	go func() {
@@ -22604,7 +22604,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		return "", e.ctx.Err()
 	case sendErr := <-sendDone:
 		if sendErr != nil {
-			agentSession.Close()
+			_ = agentSession.Close()
 			return "", fmt.Errorf("send relay message: %w", sendErr)
 		}
 	}
@@ -22641,7 +22641,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			drain(nil)
 			return e.relayPartialResponseOrError(ctx.Err(), textParts, fromProject, e.name)
 		case <-e.ctx.Done():
-			agentSession.Close()
+			_ = agentSession.Close()
 			return "", e.ctx.Err()
 		case event, ok = <-agentSession.Events():
 		}
