@@ -22506,9 +22506,13 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		}
 		return "", err
 	}
+	// The agent can finish in the background after the caller's deadline.
+	// Give this turn its own cancellation boundary for forced cleanup.
+	sessionCtx, cancelSession := context.WithCancel(e.ctx)
 	lockHeld := true
 	defer func() {
 		if lockHeld {
+			cancelSession()
 			session.Unlock(lockGen)
 		}
 	}()
@@ -22527,10 +22531,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		inj.SetSessionEnv(envVars)
 	}
 
-	// Use the engine context (not the relay timeout context) so that the
-	// agent process is not killed when the relay deadline fires. The relay
-	// timeout only controls how long we *wait* for the response.
-	agentSession, err := e.startRelayAgentSession(agent, session, sessions, relaySessionKey)
+	agentSession, err := e.startRelayAgentSession(sessionCtx, agent, session, sessions, relaySessionKey)
 	if err != nil {
 		// Surface only the safe user-facing guidance (e.g. the agent
 		// version-upgrade instruction); keep probe diagnostics in the log.
@@ -22564,9 +22565,48 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 
 	saveRelaySessionID(agentSession.CurrentSessionID(), false)
 
-	if err := agentSession.Send(message, "", nil, nil); err != nil {
+	// An unbuffered handoff transfers ownership of Close only after Send
+	// returns. Some agents still register workers or write events inside Send.
+	sendDone := make(chan error)
+	stopped := make(chan struct{})
+	closeAndUnlock := func() {
 		agentSession.Close()
-		return "", fmt.Errorf("send relay message: %w", err)
+		session.Unlock(lockGen)
+	}
+	go func() {
+		err := agentSession.Send(message, "", nil, nil)
+		select {
+		case sendDone <- err:
+		case <-stopped:
+			closeAndUnlock()
+		}
+	}()
+	drain := func(pendingSend <-chan error) {
+		lockHeld = false
+		go func() {
+			sent := e.drainRelaySession(agentSession, session, sessions, agent.Name(), relaySessionKey, pendingSend)
+			cancelSession()
+			if sent {
+				closeAndUnlock()
+			} else {
+				// The drain stopped before Send returned. Leave cleanup
+				// with the sender, even if it ignores cancellation.
+				close(stopped)
+			}
+		}()
+	}
+	select {
+	case <-ctx.Done():
+		drain(sendDone)
+		return "", ctx.Err()
+	case <-e.ctx.Done():
+		drain(sendDone)
+		return "", e.ctx.Err()
+	case sendErr := <-sendDone:
+		if sendErr != nil {
+			agentSession.Close()
+			return "", fmt.Errorf("send relay message: %w", sendErr)
+		}
 	}
 
 	var textParts []string
@@ -22593,7 +22633,21 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		}
 	}()
 	firstEvent := true
-	for event := range agentSession.Events() {
+	for {
+		var event Event
+		var ok bool
+		select {
+		case <-ctx.Done():
+			drain(nil)
+			return e.relayPartialResponseOrError(ctx.Err(), textParts, fromProject, e.name)
+		case <-e.ctx.Done():
+			agentSession.Close()
+			return "", e.ctx.Err()
+		case event, ok = <-agentSession.Events():
+		}
+		if !ok {
+			break
+		}
 		canRetry := firstEvent && event.ResumeFailure != nil
 		firstEvent = false
 		switch event.Type {
@@ -22651,14 +22705,6 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		case EventPermissionRequest:
 			e.respondToInternalPermission(agentSession, event)
 		}
-		if ctx.Err() != nil {
-			// Relay timed out. Let the agent finish its turn in the
-			// background so the session state is saved cleanly and the
-			// session remains resumable for the next relay call.
-			lockHeld = false
-			go e.drainRelaySession(agentSession, session, sessions, agent.Name(), relaySessionKey, lockGen)
-			return e.relayPartialResponseOrError(ctx.Err(), textParts, fromProject, e.name)
-		}
 	}
 
 	// Event channel closed without EventResult.
@@ -22699,51 +22745,64 @@ func (e *Engine) relayPartialResponseOrError(ctxErr error, textParts []string, f
 	return fmt.Sprintf(e.i18n.T(MsgRelayPartial), partial), nil
 }
 
-// drainRelaySession runs in a goroutine after a relay timeout. It lets the
-// agent finish its current turn (saving the session ID for future resumption),
-// responds to permission requests without a reviewer, and then closes the session. A 10-minute
-// safety timeout prevents the goroutine from leaking if the agent hangs.
-func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, sessions *SessionManager, agentName, relaySessionKey string, lockGen uint64) {
+// drainRelaySession keeps a timed-out turn resumable. It reports whether
+// Send has returned and the caller can safely close the agent session.
+func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, sessions *SessionManager, agentName, relaySessionKey string, pendingSend <-chan error) bool {
 	timer := time.NewTimer(10 * time.Minute)
 	defer timer.Stop()
-	defer session.Unlock(lockGen)
 
-	for {
+	// Synchronous agents can fill their event queue before Send returns.
+	// Keep reading, but don't close the session or commit a pending ID
+	// based on a queued result until Send has succeeded.
+	events := agentSession.Events()
+	var pendingID string
+	finished := false
+	for !finished || pendingSend != nil {
 		select {
-		case ev, ok := <-agentSession.Events():
+		case err := <-pendingSend:
+			if err != nil {
+				return true
+			}
+			pendingSend = nil
+			if pendingID != "" {
+				session.SetAgentSessionID(pendingID, agentName)
+				sessions.Save()
+			}
+		case ev, ok := <-events:
 			if !ok {
-				// Event channel closed — session ended naturally.
-				agentSession.Close()
-				return
+				events = nil
+				finished = true
+				continue
 			}
 			if ev.SessionID != "" {
-				session.SetAgentSessionID(ev.SessionID, agentName)
-				sessions.Save()
+				if pendingSend != nil {
+					pendingID = ev.SessionID
+				} else {
+					session.SetAgentSessionID(ev.SessionID, agentName)
+					sessions.Save()
+				}
 			}
 			switch ev.Type {
 			case EventResult:
 				slog.Info("relay: background drain completed (agent finished turn)",
 					"relay_key", relaySessionKey)
-				agentSession.Close()
-				return
+				finished = true
 			case EventError:
 				slog.Warn("relay: background drain got error",
 					"relay_key", relaySessionKey, "error", ev.Error)
-				agentSession.Close()
-				return
+				finished = true
 			case EventPermissionRequest:
 				e.respondToInternalPermission(agentSession, ev)
 			}
 		case <-timer.C:
-			slog.Warn("relay: background drain timed out, closing session",
+			slog.Warn("relay: background drain timed out, canceling session",
 				"relay_key", relaySessionKey)
-			agentSession.Close()
-			return
+			return pendingSend == nil
 		case <-e.ctx.Done():
-			agentSession.Close()
-			return
+			return pendingSend == nil
 		}
 	}
+	return true
 }
 
 // cmdBind handles /bind — establishes a relay binding between bots in a group chat.
@@ -23958,12 +24017,12 @@ func (e *Engine) cmdWebStatus(p Platform, msg *Message) {
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgWebStatus), url))
 }
 
-func (e *Engine) startRelayAgentSession(agent Agent, session *Session, sessions *SessionManager, relaySessionKey string) (AgentSession, error) {
+func (e *Engine) startRelayAgentSession(ctx context.Context, agent Agent, session *Session, sessions *SessionManager, relaySessionKey string) (AgentSession, error) {
 	if e.isPrimaryAgent(agent) {
 		e.modelMu.Lock()
 		defer e.modelMu.Unlock()
 	}
-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	agentSession, err := agent.StartSession(ctx, session.GetAgentSessionID())
 	if err != nil && session.GetAgentSessionID() != "" {
 		// Resume failed — fall back to a fresh session so the relay is not
 		// permanently broken by a corrupted/stale session ID.
@@ -23971,7 +24030,7 @@ func (e *Engine) startRelayAgentSession(agent Agent, session *Session, sessions 
 			"relay_key", relaySessionKey, "error", err)
 		session.SetAgentSessionID("", agent.Name())
 		sessions.Save()
-		agentSession, err = agent.StartSession(e.ctx, "")
+		agentSession, err = agent.StartSession(ctx, "")
 	}
 	return agentSession, err
 }
