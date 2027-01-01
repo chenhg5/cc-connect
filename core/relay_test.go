@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -100,13 +102,6 @@ func TestRelayManager_TimeoutCoversWholeJob(t *testing.T) {
 		done <- err
 	}()
 
-	// HandleRelay only observes ctx cancellation after an event arrives. With
-	// the fix the 30ms timeout has already fired by the time the request echo
-	// (which blocks up to 500ms) returns, so this single late event makes the
-	// relay return promptly.
-	time.Sleep(60 * time.Millisecond)
-	targetSession.events <- Event{Type: EventThinking, Content: "late"}
-
 	select {
 	case err := <-done:
 		if err == nil {
@@ -115,6 +110,7 @@ func TestRelayManager_TimeoutCoversWholeJob(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Send did not return; is the timeout still applied only after the request echo?")
 	}
+	targetSession.events <- Event{Type: EventResult, Done: true}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
 		t.Fatalf("Send took %v, want it bounded by the 30ms relay timeout", elapsed)
 	}
@@ -173,15 +169,10 @@ func TestRelayManager_TimeoutPartialResponseStillVisible(t *testing.T) {
 		done <- err
 	}()
 
-	// Produce partial text, let the deadline fire, then unblock HandleRelay and
-	// let its drain goroutine close the session.
 	targetSession.events <- Event{Type: EventText, Content: "partial response", SessionID: "target-session"}
-	time.Sleep(60 * time.Millisecond)
-	targetSession.events <- Event{Type: EventThinking, Content: "late"}
-	targetSession.events <- Event{Type: EventResult, Content: "done", Done: true}
-
 	select {
 	case err := <-done:
+		targetSession.events <- Event{Type: EventResult, Content: "done", Done: true}
 		if err != nil {
 			t.Fatalf("Send() error = %v, want nil with a partial response", err)
 		}
@@ -967,15 +958,14 @@ func TestHandleRelay_ReturnsPartialOnTimeout(t *testing.T) {
 	}()
 
 	session.events <- Event{Type: EventText, Content: "partial response", SessionID: "relay-session"}
-	time.Sleep(40 * time.Millisecond)
-	// After timeout, HandleRelay consumes the next event from the channel to
-	// unblock the for-range loop, then checks ctx.Err() and spawns the drain
-	// goroutine. We need two events: one to unblock HandleRelay, and one
-	// EventResult for the drain goroutine to close the session cleanly.
-	session.events <- Event{Type: EventThinking, Content: "still working"}
+	var got relayResult
+	select {
+	case got = <-done:
+	case <-time.After(2 * time.Second):
+		session.events <- Event{Type: EventResult, Done: true}
+		t.Fatal("relay waited for an event after the deadline")
+	}
 	session.events <- Event{Type: EventResult, Content: "done", Done: true}
-
-	got := <-done
 	if got.err != nil {
 		t.Fatalf("HandleRelay() error = %v, want nil", got.err)
 	}
@@ -1023,11 +1013,14 @@ func TestHandleRelay_TimeoutExcludesToolResults(t *testing.T) {
 	const toolDump = "TOOL-OUTPUT-MUST-NOT-BE-RELAYED"
 	session.events <- Event{Type: EventToolResult, ToolName: "Bash", Content: toolDump, SessionID: "relay-session"}
 	session.events <- Event{Type: EventText, Content: "working on it", SessionID: "relay-session"}
-	time.Sleep(40 * time.Millisecond)
-	session.events <- Event{Type: EventThinking, Content: "still working"}
+	var got relayResult
+	select {
+	case got = <-done:
+	case <-time.After(2 * time.Second):
+		session.events <- Event{Type: EventResult, Done: true}
+		t.Fatal("relay waited for an event after the deadline")
+	}
 	session.events <- Event{Type: EventResult, Content: "done", Done: true}
-
-	got := <-done
 	if got.err != nil {
 		t.Fatalf("HandleRelay() error = %v, want nil", got.err)
 	}
@@ -1052,34 +1045,168 @@ func TestHandleRelay_TimeoutWithoutTextReturnsContextError(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-
-	type relayResult struct {
-		resp string
-		err  error
-	}
-	done := make(chan relayResult, 1)
+	done := make(chan error, 1)
 	go func() {
 		resp, err := e.HandleRelay(ctx, "source", "test:chat-1:user", "hello")
-		done <- relayResult{resp: resp, err: err}
+		if resp != "" {
+			err = fmt.Errorf("unexpected relay response %q", resp)
+		}
+		done <- err
 	}()
 
-	time.Sleep(40 * time.Millisecond)
-	// One event to unblock HandleRelay's for-range, one for the drain goroutine.
-	session.events <- Event{Type: EventThinking, Content: "still working"}
-	session.events <- Event{Type: EventResult, Content: "done", Done: true}
-
-	got := <-done
-	if got.resp != "" {
-		t.Fatalf("HandleRelay() response = %q, want empty", got.resp)
-	}
-	if !errors.Is(got.err, context.DeadlineExceeded) {
-		t.Fatalf("HandleRelay() error = %v, want context deadline exceeded", got.err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("HandleRelay() error = %v, want context deadline exceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		session.events <- Event{Type: EventResult, Done: true}
+		t.Fatal("relay waited for an event after the deadline")
 	}
 
+	session.events <- Event{Type: EventResult, Done: true}
 	select {
 	case <-session.closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("background drain goroutine did not close the session")
+	}
+}
+
+type blockingRelaySession struct {
+	*controllableAgentSession
+	started chan struct{}
+	release chan error
+	closes  atomic.Int32
+}
+
+func (s *blockingRelaySession) Send(_ string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	close(s.started)
+	return <-s.release
+}
+
+func (s *blockingRelaySession) Close() error {
+	s.closes.Add(1)
+	return s.controllableAgentSession.Close()
+}
+
+func TestHandleRelay_SendFailurePrecedesQueuedResult(t *testing.T) {
+	e := newTestEngine()
+	s := &blockingRelaySession{
+		controllableAgentSession: newControllableSession("relay-session"),
+		started:                  make(chan struct{}),
+		release:                  make(chan error, 1),
+	}
+	e.agent = &controllableAgent{nextSession: s}
+	sendErr := errors.New("failed to send")
+	s.events <- Event{Type: EventResult, Content: "previous turn", Done: true}
+	s.release <- sendErr
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resp, err := e.HandleRelay(ctx, "source", "test:chat-1:user", "hello")
+	if !errors.Is(err, sendErr) || resp != "" {
+		t.Fatalf("HandleRelay() = %q, %v, want only the send error", resp, err)
+	}
+}
+
+func TestHandleRelay_CancelWhileSendBlocked(t *testing.T) {
+	for _, finish := range []string{"failed", "completed", "expired", "shutdown"} {
+		t.Run(finish, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newTestEngine()
+				defer e.cancel()
+				s := &blockingRelaySession{
+					controllableAgentSession: newControllableSession("relay-session"),
+					started:                  make(chan struct{}),
+					release:                  make(chan error, 1),
+				}
+				session := e.sessions.GetOrCreateActive("relay:source:test:chat-1")
+				if finish == "expired" {
+					session.SetAgentSessionID("stale", "controllable")
+				}
+				var sessionCtx context.Context
+				e.agent = &controllableAgent{startSessionFn: func(ctx context.Context, id string) (AgentSession, error) {
+					if id == "stale" {
+						return nil, errors.New("resume failed")
+					}
+					sessionCtx = ctx
+					return s, nil
+				}}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, err := e.HandleRelay(ctx, "source", "test:chat-1:user", "hello")
+					done <- err
+				}()
+				<-s.started
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("HandleRelay() error = %v, want context canceled", err)
+					}
+				default:
+					s.release <- errors.New("test cleanup")
+					t.Fatal("relay waited for Send to return after cancellation")
+				}
+
+				if sessionCtx.Err() != nil {
+					t.Error("caller cancellation stopped the background turn")
+				}
+				if !session.Busy() {
+					t.Error("relay released the session while Send was still running")
+				}
+				switch finish {
+				case "failed":
+					s.release <- errors.New("late send failure")
+				case "completed":
+					// Synchronous agents emit their result before Send returns.
+					// The background reader must make room even in a full queue.
+					for i := 0; i < cap(s.events); i++ {
+						s.events <- Event{Type: EventThinking}
+					}
+					synctest.Wait()
+					select {
+					case s.events <- Event{Type: EventResult, SessionID: "finished", Done: true}:
+					default:
+						s.release <- errors.New("test cleanup")
+						t.Fatal("background reader left the event queue full")
+					}
+					synctest.Wait()
+					if !session.Busy() {
+						t.Error("queued result released the lock before Send returned")
+					}
+					s.release <- nil
+				case "expired":
+					time.Sleep(10 * time.Minute)
+				case "shutdown":
+					e.cancel()
+				}
+				synctest.Wait()
+				if !errors.Is(sessionCtx.Err(), context.Canceled) {
+					t.Error("session context was not canceled")
+				}
+				if finish == "expired" || finish == "shutdown" {
+					// Simulate an adapter slow to unwind after cancellation.
+					if s.closes.Load() != 0 || !session.Busy() {
+						t.Error("session closed or unlocked while Send was still running")
+					}
+					s.release <- errors.New("closed")
+					synctest.Wait()
+				}
+				if got := s.closes.Load(); got != 1 {
+					t.Errorf("Close called %d times, want once", got)
+				}
+				if session.Busy() {
+					t.Error("background reader left the session locked")
+				}
+				if finish == "completed" && session.GetAgentSessionID() != "finished" {
+					t.Error("background reader did not save the session ID")
+				}
+			})
+		})
 	}
 }
 

@@ -81,7 +81,7 @@ func TestSwitchProvider_PreservesConcurrentRuntimeModelUpdate(t *testing.T) {
 	}
 
 	key := "test:launch"
-	if _, err := e.startRelayAgentSession(a, e.sessions.GetOrCreateActive(key), e.sessions, key); err != nil {
+	if _, err := e.startRelayAgentSession(e.ctx, a, e.sessions.GetOrCreateActive(key), e.sessions, key); err != nil {
 		t.Fatal(err)
 	}
 	launches := a.recordedLaunches()
