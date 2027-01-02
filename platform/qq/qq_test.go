@@ -214,3 +214,17 @@ func TestMessageMentionsSelf_FailsOpenWithoutSelfID(t *testing.T) {
 		t.Error("should fail open (return true) when selfID is unknown")
 	}
 }
+
+func TestDownloadFile_NonOKStatusReturnsError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<html>expired</html>"))
+	}))
+	defer ts.Close()
+
+	data, mime, err := downloadFile(ts.URL)
+	if err == nil {
+		t.Fatalf("expected error for HTTP 404, got data=%q mime=%q", data, mime)
+	}
+}
